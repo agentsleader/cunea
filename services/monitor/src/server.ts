@@ -1,0 +1,1276 @@
+import { createReadStream } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { homedir } from 'node:os';
+import { extname, resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import type { CameraNurseryConfig, GuestSnapshot, SleepLogEntry, SoothingSoundKind, CameraDevice, CameraDiscoveryResult, CameraPairingStatus, CameraProfile, CameraTlsPinStatus, MonitorSnapshot, RunMode } from '@cunea/shared';
+import { createAlertDispatcherFromEnv } from './alerts.ts';
+import { LocalVlmDetector, MotionGatedDetector, SimulatedDetector } from './detectors.ts';
+import { MotionGate } from './motion.ts';
+import { parseLabels, TEST_ROLLS } from './evaluation.ts';
+import { captureLivePhoto } from './ffmpeg.ts';
+import type { VideoInput } from './ffmpeg.ts';
+import { startGo2rtc } from './go2rtc.ts';
+import type { Go2rtc } from './go2rtc.ts';
+import { MonitorSession, quietAudio } from './session.ts';
+import { MAX_SNAPSHOT_BYTES, SnapshotError, SnapshotStore, snapshotDisposition } from './snapshots.ts';
+import type { StreamCredentials } from './camera-secrets.ts';
+import { CameraRegistry, readProfile, watchCredentials } from './cameras.ts';
+import { discoverCameras } from './discover.ts';
+import { relayRtspTls, verifyCameraStream } from './rtsp-probe.ts';
+import { isThinginoApiKey, ThinginoError } from './thingino.ts';
+import type { ThinginoClient } from './thingino.ts';
+import { playSoothingAudio } from './thingino-controls.ts';
+import type { CameraAudioPatch, CameraImagePatch, CameraTimelapsePatch } from './thingino-controls.ts';
+import { CameraCertPins, probeTlsCertificate, verifyPinnedPeerCertificate } from './tls-pin.ts';
+
+import { NurseryConfigStore } from './crib-config.ts';
+import { SleepLog, summarizeSleep } from './sleep-log.ts';
+import { GuestLinkStore } from './guest-links.ts';
+import type { GuestLinkAccess } from './guest-links.ts';
+import { AuditLog } from './audit-log.ts';
+import type { AuditEvent } from './audit-log.ts';
+import { ClimateTracker } from './nursery-sensors.ts';
+import type { NurseryClimateReading } from './nursery-sensors.ts';
+import { GESTURE_CATALOG } from './gestures.ts';
+import type { GestureTriggerEvent } from './gestures.ts';
+import { NurseryMonitor } from './nursery-monitor.ts';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const fixture = resolve(root, 'fixtures/staged-roll.mp4');
+const poster = resolve(root, 'fixtures/poster.jpg');
+const modelClip = process.env.STAGED_MP4 ? resolve(process.env.STAGED_MP4) : fixture;
+const pins = await CameraCertPins.open();
+const cameras = await CameraRegistry.open(resolve(homedir(), '.cunea', 'cameras.json'), pins);
+const photos = new SnapshotStore();
+const nurseryDirectory = resolve(homedir(), '.cunea');
+const [nurseryConfigs, sleepLog] = await Promise.all([
+  NurseryConfigStore.open(resolve(nurseryDirectory, 'nursery-config.json')),
+  SleepLog.open(resolve(nurseryDirectory, 'sleep-log.jsonl')),
+]);
+const guestLinks = GuestLinkStore.open(resolve(nurseryDirectory, 'guest-links.json'), {
+  onRevoke: stopGuestMedia,
+});
+const auditLog = AuditLog.open(resolve(nurseryDirectory, 'audit.jsonl'));
+const climate = new ClimateTracker();
+const baseModelDetector = process.env.VLM_MODEL
+  ? new LocalVlmDetector(process.env.VLM_BASE_URL ?? 'http://127.0.0.1:11434/v1', process.env.VLM_MODEL, process.env.VLM_API_KEY,
+    { allowPrivateNetwork: process.env.VLM_ALLOW_PRIVATE === '1' })
+  : undefined;
+function modelFor(cribRoi?: CameraNurseryConfig['cribRoi']) {
+  return baseModelDetector && process.env.MOTION_GATE !== '0'
+    ? new MotionGatedDetector(baseModelDetector, new MotionGate({ roi: cribRoi ?? undefined }))
+    : baseModelDetector;
+}
+const sampleMs = integer('SAMPLE_MS', 500, 250, 5_000);
+const config = {
+  tummyReadings: integer('TUMMY_READINGS', 2, 2, 30),
+  backReadings: integer('BACK_READINGS', 2, 2, 30),
+  stallMs: integer('STALL_MS', 4_000, sampleMs * 2, 60_000),
+};
+const port = integer('PORT', 4310, 1024, 65535);
+const go2rtcPorts = {
+  api: integer('GO2RTC_API_PORT', 1984, 1024, 65535),
+  rtsp: integer('GO2RTC_RTSP_PORT', 8554, 1024, 65535),
+  webrtc: integer('GO2RTC_WEBRTC_PORT', 8555, 1024, 65535),
+};
+const alerts = createAlertDispatcherFromEnv(process.env, 'http://127.0.0.1:' + port);
+
+const ready: MonitorSnapshot = {
+  runId: null, mode: 'live', source: 'preview', modelAvailable: Boolean(baseModelDetector),
+  modelInput: 'rtsp', input: 'rtsp', mediaUrl: '/media/live.jpg',
+  posterUrl: null, status: 'ready', offlineReason: null, finished: false,
+  reading: null, positions: [], previewVersion: 0, events: [], evaluation: null,
+  rollWindows: null, detectorError: null,
+};
+let session: MonitorSession | undefined;
+let nursery: NurseryMonitor | undefined;
+let nightlight: { timer: NodeJS.Timeout; stop: () => Promise<void> } | undefined;
+let soothingUntil = 0;
+let autoSootheAfter = 0;
+let talkNegotiations = 0;
+let router: Go2rtc | undefined;
+let routerStopped = Promise.resolve();
+let tlsRelay: Awaited<ReturnType<typeof relayRtspTls>> | undefined;
+let audioEnabled = true;
+let activeCameraId: string | undefined;
+let activeCameraAddress: string | undefined;
+let startingCamera: { id?: string; controller: AbortController } | undefined;
+const startupId = cameras.startupId() ?? cameras.selectedId;
+let startupCamera: MonitorSnapshot['startupCamera'] = startupId ? { id: startupId } : undefined;
+const clients = new Set<ServerResponse>();
+const guestClients = new Map<ServerResponse, { token: string; link: GuestLinkAccess }>();
+const guestMedia = new Map<string, { controller: AbortController; timer: NodeJS.Timeout }>();
+const liveRequests = new Set<AbortController>();
+const liveVideoUrls = { webrtc: '/api/live/webrtc', mp4: '/api/live/mp4', talk: '/api/live/talk' };
+
+function snapshot(): MonitorSnapshot {
+  const view = session?.snapshot() ?? ready;
+  const selectedCameraId = startupCamera?.id ?? cameras.selectedId;
+  const nurseryStatus = {
+    climate: climate.latest(),
+    activeGuests: guestLinks.activeGuestCount(),
+    gesturesEnabled: nursery?.gesturesEnabled ?? false,
+    lastGesture: nursery?.lastGesture ?? null,
+    parentPausedUntil: nursery?.parentPausedUntil ?? null,
+  };
+  if (view.input !== 'rtsp') return { ...view, selectedCameraId, nursery: nurseryStatus };
+  const camera = activeCameraId && cameras.profile(activeCameraId);
+  return {
+    ...view,
+    nursery: nurseryStatus,
+    selectedCameraId,
+    startupCamera,
+    audio: view.audio ?? { enabled: audioEnabled, ...quietAudio },
+    ...(camera && { liveCamera: { id: camera.id, name: camera.name } }),
+    ...(router?.running && { liveVideoUrls }),
+  };
+}
+
+function canStream(view: MonitorSnapshot) {
+  return Boolean(view.liveVideoUrls && (view.status === 'connecting' || view.status === 'online'));
+}
+
+function stopGuestMedia(id: string) {
+  const lease = guestMedia.get(id);
+  if (!lease) return;
+  guestMedia.delete(id);
+  clearTimeout(lease.timer);
+  lease.controller.abort();
+}
+
+function guestMediaSignal(link: GuestLinkAccess) {
+  const existing = guestMedia.get(link.id);
+  if (existing) return existing.controller.signal;
+  const controller = new AbortController();
+  const remainingMs = Date.parse(link.expiresAt) - Date.now();
+  const timer = setTimeout(() => stopGuestMedia(link.id), remainingMs).unref();
+  guestMedia.set(link.id, { controller, timer });
+  return controller.signal;
+}
+
+function stopLiveRequests() {
+  for (const id of guestMedia.keys()) stopGuestMedia(id);
+  for (const request of liveRequests) request.abort();
+  liveRequests.clear();
+}
+
+function sendSnapshot(res: ServerResponse, message: string) {
+  if (res.writableNeedDrain) {
+    res.destroy();
+    clients.delete(res);
+    guestClients.delete(res);
+  } else {
+    res.write(message);
+  }
+}
+
+function publish() {
+  const view = snapshot();
+  if ((liveRequests.size || guestMedia.size) && !canStream(view)) stopLiveRequests();
+  if (clients.size) {
+    const message = 'data: ' + JSON.stringify(view) + '\n\n';
+    for (const client of clients) sendSnapshot(client, message);
+  }
+  for (const [client, { token, link }] of guestClients) sendGuestSnapshot(client, token, link, view);
+}
+
+function clearPlayback() {
+  stopLiveRequests();
+  stopNightlight();
+  nursery?.dispose();
+  nursery = undefined;
+  soothingUntil = 0;
+  autoSootheAfter = 0;
+  session?.dispose();
+  session = undefined;
+  tlsRelay?.stop();
+  tlsRelay = undefined;
+  activeCameraId = undefined;
+  activeCameraAddress = undefined;
+  if (router) routerStopped = router.stop();
+  router = undefined;
+}
+
+function stopPlayback() {
+  startingCamera?.controller.abort();
+  startupCamera = undefined;
+  clearPlayback();
+}
+
+function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['rollWindows'] = null) {
+  const isTest = mode === 'test';
+  const id = input.kind === 'rtsp' ? activeCameraId : undefined;
+  const nurseryConfig = id ? nurseryConfigs.get(id) : undefined;
+  const detector = isTest ? new SimulatedDetector() : modelFor(nurseryConfig?.cribRoi);
+  const monitoring = id && nurseryConfig && input.kind === 'rtsp' ? new NurseryMonitor({
+    config: nurseryConfig, model: baseModelDetector, sampleMs, publish,
+    onGesture: (event, signal) => handleGesture(id, input.url, event, signal),
+    onEvent: (event) => {
+      recordSleep(id, event.kind === 'rule' ? 'custom_rule' : 'parent_checkin',
+        { timestamp: event.detectedAt, detail: event.message });
+      session?.addNurseryEvent(event);
+    },
+  }) : undefined;
+  nursery = monitoring;
+  session = new MonitorSession({
+    mode, detector, input, config,
+    sampleMs: isTest ? 500 : sampleMs,
+    modelAvailable: ready.modelAvailable,
+    modelInput: input.kind,
+    mediaUrl: isTest ? '/media/staged-roll.mp4' : input.kind === 'clip' ? '/media/model.mp4' : '/media/live.jpg',
+    posterUrl: input.kind === 'clip' && input.path === fixture ? '/media/poster.jpg' : null,
+    rollWindows: isTest ? TEST_ROLLS : mode === 'model' ? modelLabels : null,
+    ...(id && monitoring && {
+      onLiveFrame: (frame, signal) => monitoring.frame(frame, signal),
+      onPositionChange: (position) => recordSleep(id, 'position', { position }),
+      alertsPaused: () => monitoring.alertsPaused,
+    }),
+    onRollEvent: (event) => {
+      if (id) recordSleep(id, 'roll_alert', { timestamp: event.detectedAt, detail: event.message });
+      void alerts.dispatchRollEvent(event).catch(() => undefined);
+    },
+    audioRtspUrl: router?.rtspUrl, audioEnabled,
+    onSoundAlert: (event) => {
+      if (id) {
+        recordSleep(id, 'sound_alert', { timestamp: event.detectedAt, db: event.db, detail: event.classification?.kind });
+        const { autoSoothe } = nurseryConfigs.get(id);
+        if (autoSoothe.enabled && autoSoothe.durationSeconds > 0 && Date.now() >= autoSootheAfter) {
+          void playCameraSound(id, autoSoothe.sound, autoSoothe.durationSeconds, true).catch(() => undefined);
+        }
+      }
+      void alerts.dispatchSoundAlert(event).catch(() => undefined);
+    },
+  }, publish);
+  publish();
+  return snapshot();
+}
+
+function recordSleep(cameraId: string, kind: SleepLogEntry['kind'],
+  fields: Partial<Omit<SleepLogEntry, 'cameraId' | 'kind'>> = {}) {
+  void sleepLog.append({ timestamp: new Date().toISOString(), cameraId, kind, ...fields })
+    .catch(() => console.error('Cunea could not write a sleep log entry.'));
+}
+
+function recordAudit(event: AuditEvent) {
+  try { auditLog.record(event); }
+  catch { console.error('Cunea could not write an audit entry.'); }
+}
+
+function stopNightlight() {
+  if (!nightlight) return;
+  clearTimeout(nightlight.timer);
+  void nightlight.stop().catch(() => undefined);
+  nightlight = undefined;
+}
+
+async function handleGesture(id: string, rtspUrl: string, event: GestureTriggerEvent, signal: AbortSignal) {
+  signal.throwIfAborted();
+  recordAudit({ kind: 'gesture_triggered', actor: 'Gesture', detail: event.gesture, cameraId: id });
+  recordSleep(id, 'gesture', { detail: event.gesture, timestamp: event.detectedAt });
+  switch (event.gesture) {
+    case 'open_palm':
+      return nursery?.togglePauseAlerts() ? 'Alerts paused' : 'Alerts resumed';
+    case 'thumbs_up':
+      nursery?.checkIn(event.frameMs);
+      return 'Check-in recorded';
+    case 'peace': {
+      const camera = cameras.profile(id);
+      if (!camera) throw new Error('Camera unavailable.');
+      const jpeg = await captureLivePhoto(rtspUrl, signal);
+      signal.throwIfAborted();
+      await photos.save(camera, jpeg, new Date(event.detectedAt));
+      recordAudit({ kind: 'photo_taken', actor: 'Gesture', cameraId: id });
+      return 'Photo saved';
+    }
+    case 'shush': {
+      const sound = Date.now() < soothingUntil ? 'stop' : nurseryConfigs.get(id).autoSoothe.sound;
+      await playCameraSound(id, sound);
+      return sound === 'stop' ? 'Soothing sound stopped' : 'Soothing sound playing';
+    }
+    case 'wave': {
+      const camera = cameras.get(id);
+      if (!camera) throw new Error('Camera unavailable.');
+      const stop = () => camera.controls.setNightlight(false);
+      await camera.controls.setNightlight(true);
+      if (signal.aborted) {
+        await stop();
+        signal.throwIfAborted();
+      }
+      clearTimeout(nightlight?.timer);
+      nightlight = { stop, timer: setTimeout(stopNightlight, 120_000).unref() };
+      return 'Nightlight on for two minutes';
+    }
+  }
+}
+
+const THINGINO_DEFAULT_CREDENTIALS: StreamCredentials = { username: 'thingino', password: 'thingino' };
+
+async function verifyWithDefaults(
+  camera: CameraProfile, credentials: StreamCredentials, allowDefaults: boolean, signal: AbortSignal,
+) {
+  try {
+    return { cameraUrl: await verifyCameraStream(camera, credentials, signal, pins), credentials };
+  } catch (error) {
+    const isThingino = camera.kind === 'thingino' || camera.stream.path === '/ch0';
+    if (allowDefaults && !credentials.username && isThingino && error instanceof ThinginoError && error.status === 401) {
+      return {
+        cameraUrl: await verifyCameraStream(camera, THINGINO_DEFAULT_CREDENTIALS, signal, pins),
+        credentials: THINGINO_DEFAULT_CREDENTIALS,
+      };
+    }
+    throw error;
+  }
+}
+
+async function connectCamera(
+  camera: CameraProfile & { id?: string }, credentials: StreamCredentials, save: () => Promise<CameraDevice>,
+  reuseSession = false, allowDefaults = false,
+) {
+  if (startingCamera) throw new ThinginoError(409, 'A camera feed is already starting.');
+  const { id } = camera;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, shutdown.signal]);
+  startingCamera = { id, controller };
+  let next: Go2rtc | undefined;
+  let nextTlsRelay: typeof tlsRelay;
+  try {
+    const verified = await verifyWithDefaults(camera, credentials, allowDefaults, signal);
+    const { cameraUrl, credentials: activeCredentials } = verified;
+    signal.throwIfAborted();
+    const address = new URL(cameraUrl).host;
+    if (reuseSession && id === activeCameraId && address === activeCameraAddress && session && router?.running) {
+      session.retryLive();
+      return await save();
+    }
+    clearPlayback();
+    await routerStopped;
+    const upstream = new URL(cameraUrl);
+    if (upstream.protocol === 'rtsps:') nextTlsRelay = await relayRtspTls(upstream, camera.host, pins);
+    const source = nextTlsRelay?.url ?? cameraUrl;
+    next = await startGo2rtc({ cameraUrl: source, root, signal, bin: process.env.GO2RTC_BIN, ports: go2rtcPorts });
+    signal.throwIfAborted();
+    // Direct FFmpeg input puts the URL in its process arguments.
+    if (!next && activeCredentials.username) {
+      throw new ThinginoError(503, 'The private stream relay is unavailable. Check the go2rtc installation.');
+    }
+    const device = await save();
+    signal.throwIfAborted();
+    router = next;
+    next = undefined;
+    tlsRelay = nextTlsRelay;
+    nextTlsRelay = undefined;
+    activeCameraId = device.id;
+    activeCameraAddress = address;
+    startupCamera = undefined;
+    start('live', { kind: 'rtsp', url: router?.rtspUrl ?? source, fastProbe: Boolean(router) });
+    return device;
+  } catch (error) {
+    if (signal.aborted) throw new ThinginoError(409, 'Starting the camera feed was canceled.');
+    throw error;
+  } finally {
+    controller.abort();
+    nextTlsRelay?.stop();
+    await next?.stop();
+    startingCamera = undefined;
+  }
+}
+
+async function watchCamera(id: string | null, value: unknown) {
+  const camera = cameras.profile(id ?? cameras.selectedId ?? '');
+  if (!camera) throw new ThinginoError(404, 'Select a camera from Camera settings.');
+  const { credentials, update } = watchCredentials(value, cameras.credentials(camera.id));
+  const allowDefaults = update === undefined && !credentials.username;
+  await connectCamera(camera, credentials, () => cameras.activate(camera.id, update), update === undefined, allowDefaults);
+  return snapshot();
+}
+
+async function addCamera(value: unknown) {
+  if (!value || typeof value !== 'object' || !('profile' in value)) return cameras.add(value);
+  if (Object.keys(value).some((key) => key !== 'profile' && key !== 'credentials') || !('credentials' in value)) {
+    throw new ThinginoError(400, 'Enter a camera profile and login details.');
+  }
+  const profile = readProfile(value.profile);
+  if (cameras.list().some(({ host }) => host === profile.host)) {
+    throw new ThinginoError(409, 'This camera is already saved. Select it in Settings to connect.');
+  }
+  const { credentials, update } = watchCredentials(value.credentials);
+  const allowDefaults = update === undefined && !credentials.username;
+  return connectCamera(profile, credentials, () => cameras.add(profile, { credentials: update ?? null }), false, allowDefaults);
+}
+
+function cameraEndpointChanged(id: string | null) {
+  if (startingCamera && startingCamera.id === id) startingCamera.controller.abort();
+  if (startupCamera?.id === id) startupCamera = undefined;
+  if (activeCameraId === id) {
+    clearPlayback();
+    publish();
+  }
+}
+
+const mime: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.mp4': 'video/mp4',
+  '.jpg': 'image/jpeg', '.png': 'image/png', '.ico': 'image/x-icon', '.ttf': 'font/ttf',
+  '.woff': 'font/woff', '.woff2': 'font/woff2',
+};
+
+function respond(res: ServerResponse, code: number, body: unknown) {
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+const cameraMethods: Readonly<Record<string, readonly string[]>> = {
+  '/api/camera/discover': ['GET'],
+  '/api/camera/devices': ['GET', 'POST'],
+  '/api/camera/devices/update': ['POST'],
+  '/api/camera/devices/remove': ['POST'],
+  '/api/camera/watch': ['POST'],
+  '/api/camera/status': ['GET'],
+  '/api/camera/pair': ['GET', 'POST'],
+  '/api/camera/unpair': ['POST'],
+  '/api/camera/auth': ['POST'],
+  '/api/camera/logout': ['POST'],
+  '/api/camera/network': ['GET', 'POST'],
+  '/api/camera/wifi-scan': ['GET'],
+  '/api/camera/daynight': ['GET', 'POST'],
+  '/api/camera/reboot': ['POST'],
+  '/api/camera/controls': ['GET'],
+  '/api/camera/controls/privacy': ['POST'],
+  '/api/camera/controls/nightlight': ['POST'],
+  '/api/camera/controls/status-led': ['POST'],
+  '/api/camera/controls/image': ['POST'],
+  '/api/camera/controls/zoom': ['POST'],
+  '/api/camera/controls/audio': ['POST'],
+  '/api/camera/controls/recording': ['POST'],
+  '/api/camera/controls/timelapse': ['POST'],
+  '/api/camera/controls/motion': ['POST'],
+  '/api/camera/controls/sound': ['POST'],
+  '/api/camera/tls': ['GET'],
+  '/api/camera/tls/trust': ['POST'],
+  '/api/camera/tls/forget': ['POST'],
+};
+
+const cameraScans = new Map<boolean, Promise<CameraDiscoveryResult>>();
+
+function discoverNearby(includeOnvif: boolean) {
+  const pending = cameraScans.get(includeOnvif);
+  if (pending) return pending;
+  const previous = Array.from(cameraScans.values()).at(-1);
+  const work = (previous?.catch(() => undefined) ?? Promise.resolve()).then(() =>
+    discoverCameras({ includeOnvif, existingHosts: cameras.list().map((camera) => camera.host) }),
+  ).finally(() => { cameraScans.delete(includeOnvif); });
+  cameraScans.set(includeOnvif, work);
+  return work;
+}
+
+async function readCameraBody(req: IncomingMessage): Promise<unknown> {
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    throw new ThinginoError(415, 'Expected JSON camera settings.');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > 8 * 1024) {
+      req.resume();
+      throw new ThinginoError(413, 'Camera settings are too large.');
+    }
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new ThinginoError(400, 'Expected valid JSON camera settings.'); }
+}
+
+function settingValue(body: unknown, name: string) {
+  if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !Object.hasOwn(body, name)) {
+    throw new ThinginoError(400, 'Check the setting name and value.');
+  }
+  return (body as Record<string, unknown>)[name];
+}
+
+function readPairing(body: unknown): (camera: ThinginoClient) => Promise<string> {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const { mode, ...input } = body as Record<string, unknown>;
+    if (mode === 'button' && !Object.keys(input).length) return (camera) => camera.claimButtonPairing();
+    if (mode === 'password') {
+      const password = settingValue(input, 'password');
+      if (typeof password === 'string') return (camera) => camera.pairWithPassword(password);
+    }
+    if (mode === 'apiKey') {
+      const key = settingValue(input, 'apiKey');
+      if (!isThinginoApiKey(key)) throw new ThinginoError(400, 'Enter a valid 64-character Thingino API key.');
+      return async (camera) => {
+        await camera.unlock({ apiKey: key });
+        return key;
+      };
+    }
+  }
+  throw new ThinginoError(400, 'Choose a camera pairing method and enter its details.');
+}
+
+function enabledSetting(body: unknown) {
+  const enabled = settingValue(body, 'enabled');
+  if (typeof enabled !== 'boolean') throw new ThinginoError(400, 'Choose whether to turn the setting on or off.');
+  return enabled;
+}
+
+function tlsStatus(host: string): CameraTlsPinStatus {
+  const pin = pins.get(host);
+  return pin ? { host, pinned: true, sha256: pin.sha256, firstSeenAt: pin.firstSeenAt } : { host, pinned: false };
+}
+
+async function trustCameraCertificate(camera: CameraDevice) {
+  const port = camera.scheme === 'https' || camera.stream.scheme !== 'rtsps' ? 443 : camera.stream.port;
+  const peer = await probeTlsCertificate(camera.host, port, shutdown.signal).catch(() => {
+    throw new ThinginoError(502, 'Could not read the camera certificate. Check that its encrypted connection is available.');
+  });
+  if (!cameras.profile(camera.id)) throw new ThinginoError(409, 'Camera settings changed. Open them again.');
+  const verified = await verifyPinnedPeerCertificate(camera.host, peer, pins, { trustOnFirstUse: true });
+  if (!verified.valid) throw new ThinginoError(409, verified.error);
+  return tlsStatus(camera.host);
+}
+
+async function sootheCamera(id: string, body: unknown) {
+  const sound = settingValue(body, 'sound');
+  if (sound !== 'white_noise' && sound !== 'shush' && sound !== 'lullaby' && sound !== 'stop') {
+    throw new ThinginoError(400, 'Choose a soothing sound or stop playback.');
+  }
+  await playCameraSound(id, sound);
+}
+
+async function playCameraSound(id: string, sound: SoothingSoundKind, seconds = 8, automatic = false) {
+  const active = router;
+  if (id !== activeCameraId || !active?.running || (sound !== 'stop' && snapshot().status !== 'online')) {
+    throw new ThinginoError(409, 'Open the live feed to play a soothing sound.');
+  }
+  if (sound === 'stop') {
+    await active.setSoothingAudio();
+    soothingUntil = 0;
+    return;
+  }
+  if (talkNegotiations || await active.isTalkbackActive?.()) {
+    if (!automatic) throw new ThinginoError(409, 'Finish talking before playing a soothing sound.');
+    return;
+  }
+  if (talkNegotiations || active !== router || snapshot().status !== 'online' ||
+      (automatic && (Date.now() < Math.max(soothingUntil, autoSootheAfter) || nursery?.alertsPaused))) return;
+  const duration = Math.max(1, Math.min(60, Math.round(seconds)));
+  // Reserve the speaker before generating PCM so another alert cannot start it concurrently.
+  soothingUntil = Date.now() + duration * 1_000;
+  if (automatic) autoSootheAfter = soothingUntil + 30_000;
+  try { await playSoothingAudio(sound, (audio) => active.setSoothingAudio(audio), duration); }
+  catch (error) {
+    if (active === router) {
+      soothingUntil = 0;
+      if (automatic) autoSootheAfter = 0;
+    }
+    throw error;
+  }
+}
+
+async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL) {
+  const path = url.pathname;
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const origin = req.headers.origin;
+  const site = req.headers['sec-fetch-site'];
+  if ((origin !== undefined && origin !== 'http://' + req.headers.host) ||
+      (site !== undefined && site !== 'same-origin') ||
+      (req.method === 'POST' && req.headers['x-cunea-client'] !== '1')) {
+    return respond(res, 403, { error: 'Open camera settings from the local viewer.' });
+  }
+  const methods = cameraMethods[path];
+  if (!methods) return respond(res, 404, { error: 'Camera endpoint unavailable.' });
+  if (!methods.includes(req.method ?? '')) {
+    res.setHeader('Allow', methods.join(', '));
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+  try {
+    if (path === '/api/camera/discover') {
+      const includeOnvif = url.searchParams.get('onvif') === '1' || url.searchParams.get('onvif') === 'true';
+      return respond(res, 200, await discoverNearby(includeOnvif));
+    }
+    const id = url.searchParams.get('id');
+    if (path === '/api/camera/devices') {
+      if (req.method === 'GET') return respond(res, 200, { devices: cameras.list() });
+      return respond(res, 201, await addCamera(await readCameraBody(req)));
+    }
+    if (path === '/api/camera/devices/update') {
+      const updated = await cameras.update(id, await readCameraBody(req));
+      if (updated.id !== id) cameraEndpointChanged(id);
+      return respond(res, 200, updated);
+    }
+    if (path === '/api/camera/devices/remove') {
+      await cameras.remove(id);
+      cameraEndpointChanged(id);
+      return respond(res, 200, { removed: true });
+    }
+    if (path === '/api/camera/watch') return respond(res, 201, await watchCamera(id, await readCameraBody(req)));
+    const camera = cameras.get(id);
+    if (path === '/api/camera/status') {
+      return respond(res, 200, camera ? await camera.status() :
+        { configured: false, host: null, authenticated: false, authMode: null });
+    }
+    if (!camera) return respond(res, 503, { error: 'Add a local Thingino camera first.' });
+    const deviceId = id ?? cameras.list()[0].id;
+    if (path.startsWith('/api/camera/tls')) {
+      const device = id === null ? cameras.list()[0] : cameras.profile(id)!;
+      if (path === '/api/camera/tls/trust') return respond(res, 200, await trustCameraCertificate(device));
+      if (path === '/api/camera/tls/forget') {
+        const removed = await pins.unpin(device.host);
+        if (removed && device.stream.scheme === 'rtsps') cameraEndpointChanged(device.id);
+      }
+      return respond(res, 200, tlsStatus(device.host));
+    }
+    if (path.startsWith('/api/camera/controls')) {
+      const controls = camera.controls;
+      if (req.method === 'GET') return respond(res, 200, await controls.getNurseryState());
+      const body = await readCameraBody(req);
+      switch (path) {
+        case '/api/camera/controls/privacy': {
+          const enabled = enabledSetting(body);
+          await controls.setPrivacy(enabled);
+          recordAudit({ kind: 'privacy_toggled', actor: 'Local viewer', cameraId: deviceId,
+            detail: enabled ? 'Privacy on' : 'Privacy off' });
+          break;
+        }
+        case '/api/camera/controls/nightlight':
+          await controls.setNightlight(enabledSetting(body));
+          if (deviceId === activeCameraId && nightlight) {
+            clearTimeout(nightlight.timer);
+            nightlight = undefined;
+          }
+          break;
+        case '/api/camera/controls/status-led': await controls.setStatusLed(enabledSetting(body)); break;
+        case '/api/camera/controls/image': await controls.setImage(body as CameraImagePatch); break;
+        case '/api/camera/controls/zoom': await controls.setZoom(settingValue(body, 'factor') as number); break;
+        case '/api/camera/controls/audio': await controls.setAudio(body as CameraAudioPatch); break;
+        case '/api/camera/controls/recording': await controls.setRecording(enabledSetting(body)); break;
+        case '/api/camera/controls/timelapse': await controls.setTimelapse(body as CameraTimelapsePatch); break;
+        case '/api/camera/controls/motion': await controls.setOnCameraMotion(enabledSetting(body)); break;
+        case '/api/camera/controls/sound': await sootheCamera(id ?? cameras.list()[0].id, body); break;
+      }
+      return respond(res, 200, { status: 'ok' });
+    }
+    switch (path) {
+      case '/api/camera/pair': {
+        if (req.method === 'GET') {
+          const { supported, active, remainingSec } = await camera.getButtonPairingStatus();
+          const status: CameraPairingStatus = {
+            paired: cameras.profile(deviceId)?.hasPairedAdmin === true,
+            buttonSupported: supported, buttonWindowActive: active, remainingSec,
+          };
+          return respond(res, 200, status);
+        }
+        const status = await cameras.pairAdmin(deviceId, readPairing(await readCameraBody(req)));
+        recordAudit({ kind: 'camera_paired', actor: 'Local viewer', cameraId: deviceId });
+        return respond(res, 200, { paired: true, status });
+      }
+      case '/api/camera/unpair': {
+        const status = await cameras.clearAdminKey(deviceId);
+        recordAudit({ kind: 'camera_unpaired', actor: 'Local viewer', cameraId: deviceId });
+        return respond(res, 200, { paired: false, status });
+      }
+      case '/api/camera/auth': {
+        const body = await readCameraBody(req);
+        return respond(res, 200, await cameras.withAdminCamera(deviceId, (client) => client.unlock(body)));
+      }
+      case '/api/camera/logout':
+        return respond(res, 200, await cameras.withAdminCamera(deviceId, (client) => client.logout()));
+      case '/api/camera/network': {
+        if (req.method === 'GET') return respond(res, 200, await camera.getNetworkConfig());
+        const saved = await camera.updateNetworkConfig(await readCameraBody(req));
+        // Report a confirmed save even when the camera drops the connection during apply.
+        const rebooting = saved.restart_pending && await camera.reboot().then(() => true, () => false);
+        return respond(res, 200, { ...saved, rebooting });
+      }
+      case '/api/camera/wifi-scan':
+        return respond(res, 200, await camera.scanWifi());
+      case '/api/camera/daynight':
+        return respond(res, 200, req.method === 'GET' ? await camera.getDayNightConfig() :
+          await camera.updateDayNightConfig(await readCameraBody(req)));
+      case '/api/camera/reboot':
+        return respond(res, 200, await camera.reboot());
+    }
+  } catch (error) {
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    return respond(res, 502, { error: 'Thingino could not complete the camera request.' });
+  }
+}
+
+function isReceiveOnlyOffer(offer: string) {
+  const lines = offer.trimEnd().split(/\r?\n/);
+  const sections = offer.split(/\r?\nm=/);
+  const [session, ...tracks] = sections;
+  const direction = /^a=(?:recvonly|sendonly|sendrecv|inactive)(?:$|[: \t])/i;
+  return lines[0] === 'v=0' && lines.every((line) => /^[a-z]=[^\r\u0000]*$/.test(line)) &&
+    !session.split(/\r?\n/).some((line) => direction.test(line)) &&
+    tracks.length >= 1 && tracks.length <= 2 &&
+    new Set(tracks.map((track) => track.split(' ', 1)[0])).size === tracks.length &&
+    tracks.some((track) => /^(video|audio) [1-9]\d* /.test(track)) &&
+    tracks.every((track) => /^(video|audio) \d+ \S+ .+/.test(track) &&
+      track.split(/\r?\n/).filter((line) => direction.test(line)).join() === 'a=recvonly');
+}
+
+function isTalkOffer(offer: string) {
+  const lines = offer.split(/\r?\n/);
+  const media = lines.filter((line) => line.startsWith('m='));
+  const directions = lines.filter((line) => /^a=(sendonly|sendrecv|recvonly|inactive)(?:$|[: \t])/i.test(line));
+  const audio = media[0];
+  return lines[0] === 'v=0' && media.length === 1 && /^m=audio [1-9]\d* \S+ .+/.test(audio) &&
+    directions.length === 1 && directions[0] === 'a=sendonly' &&
+    lines.indexOf(directions[0]) > lines.indexOf(audio) &&
+    lines.every((line, index) => /^[a-z]=[^\r\u0000]*$/.test(line) || (index === lines.length - 1 && !line));
+}
+
+function sameOrigin(req: IncomingMessage) {
+  const origin = req.headers.origin;
+  const site = req.headers['sec-fetch-site'];
+  return (origin === undefined || origin === 'http://' + req.headers.host) &&
+    (site === undefined || site === 'same-origin');
+}
+
+function localViewer(req: IncomingMessage) {
+  return sameOrigin(req) && req.headers['x-cunea-client'] === '1';
+}
+
+async function readSnapshotUpload(req: IncomingMessage) {
+  if (Number(req.headers['content-length']) > MAX_SNAPSHOT_BYTES) {
+    req.resume();
+    throw new SnapshotError(413, 'The photo is too large.');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_SNAPSHOT_BYTES) {
+      req.resume();
+      throw new SnapshotError(413, 'The photo is too large.');
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+async function handleSnapshots(req: IncomingMessage, res: ServerResponse, url: URL) {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const origin = req.headers.origin;
+  const site = req.headers['sec-fetch-site'];
+  const write = req.method === 'POST' || req.method === 'DELETE';
+  if ((origin !== undefined && origin !== 'http://' + req.headers.host) ||
+      (site !== undefined && site !== 'same-origin' && site !== 'none') || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Open Photos from the local viewer.' });
+  }
+
+  const collection = url.pathname === '/api/snapshots';
+  const item = /^\/api\/snapshots\/([a-f0-9-]+)(\.jpg)?$/.exec(url.pathname);
+  if (!collection && !item) return respond(res, 404, { error: 'Photo not found.' });
+  const methods = collection ? ['GET', 'POST'] : item?.[2] ? ['GET', 'HEAD'] : ['DELETE'];
+  if (!methods.includes(req.method ?? '')) {
+    res.setHeader('Allow', methods.join(', '));
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+
+  try {
+    if (req.method === 'DELETE') {
+      if (!(await photos.delete(item![1]))) return respond(res, 404, { error: 'Photo not found.' });
+      return res.writeHead(204, { 'Cache-Control': 'no-store' }).end();
+    }
+    if (item) {
+      const stored = await photos.read(item[1]);
+      if (!stored) return respond(res, 404, { error: 'Photo not found.' });
+      const { photo, jpeg } = stored;
+      return res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': jpeg.length,
+        'Content-Disposition': snapshotDisposition(photo, url.searchParams.get('download') === '1'),
+        'Cache-Control': 'no-store',
+      }).end(req.method === 'HEAD' ? undefined : jpeg);
+    }
+    if (req.method === 'GET') return respond(res, 200, { snapshots: await photos.list() });
+
+    const capturedAt = new Date();
+    const contentType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    let cameraId: unknown;
+    if (contentType === 'image/jpeg') {
+      cameraId = url.searchParams.get('cameraId') ?? undefined;
+    } else if (contentType === 'application/json') {
+      const body = await readCameraBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new SnapshotError(400, 'Expected a camera selection.');
+      }
+      cameraId = (body as { cameraId?: unknown }).cameraId;
+    } else {
+      throw new SnapshotError(415, 'Send a JPEG photo or a JSON camera selection.');
+    }
+
+    if (cameraId !== undefined && typeof cameraId !== 'string') {
+      throw new SnapshotError(400, 'Choose a camera to photograph.');
+    }
+    const camera = cameras.profile(cameraId ?? activeCameraId ?? '');
+    if (!camera) throw new SnapshotError(404, 'Camera not found.');
+    const jpeg = contentType === 'image/jpeg' ? await readSnapshotUpload(req) :
+      camera.id === activeCameraId ? session?.liveFrame() : undefined;
+    if (!jpeg) throw new SnapshotError(409, 'Wait for a live camera frame and try again.');
+    const photo = await photos.save(camera, jpeg, capturedAt);
+    recordAudit({ kind: 'photo_taken', actor: 'Local viewer', cameraId: camera.id });
+    res.setHeader('Location', photo.url);
+    return respond(res, 201, photo);
+  } catch (error) {
+    if (error instanceof SnapshotError || error instanceof ThinginoError) {
+      return respond(res, error.status, { error: error.message });
+    }
+    throw error;
+  }
+}
+
+async function proxyLive(req: IncomingMessage, res: ServerResponse, media: keyof typeof liveVideoUrls,
+  guest?: { link: GuestLinkAccess; token: string }) {
+  const isSdp = media !== 'mp4';
+  if (req.method !== (isSdp ? 'POST' : 'GET')) {
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+  if (!localViewer(req)) {
+    return respond(res, 403, { error: 'Open the live feed from the local viewer.' });
+  }
+  const active = router;
+
+  const request = new AbortController();
+  let reservingTalk = false;
+  const abort = () => request.abort();
+  liveRequests.add(request);
+  res.once('close', abort);
+  const stopUpload = () => { if (!req.complete) req.destroy(); };
+  request.signal.addEventListener('abort', stopUpload, { once: true });
+  const timeout = setTimeout(abort, isSdp ? 8_000 : 12_000);
+  try {
+    let offer: string | undefined;
+    if (isSdp) {
+      if (req.headers['content-type'] !== 'application/sdp') {
+        return respond(res, 415, { error: 'Expected an SDP offer.' });
+      }
+      let size = 0;
+      const chunks: Buffer[] = [];
+      for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        if (size > 64 * 1024) {
+          req.resume();
+          return respond(res, 413, { error: 'The SDP offer is too large.' });
+        }
+        chunks.push(chunk);
+      }
+      offer = Buffer.concat(chunks).toString('utf8');
+      if (media === 'talk' ? !isTalkOffer(offer) : !isReceiveOnlyOffer(offer)) {
+        return respond(res, 400, { error: media === 'talk' ? 'Expected a send-only audio SDP offer.' :
+          'Expected a receive-only SDP offer.' });
+      }
+    }
+    if (guest && (!guestLinks.verify(guest.token) || activeCameraId !== guest.link.cameraId)) {
+      return respond(res, 403, { error: 'This guest camera is unavailable.' });
+    }
+    if (active !== router || !active?.running || !canStream(snapshot())) {
+      return respond(res, 503, { error: 'The live feed is unavailable.' });
+    }
+    if (media === 'talk') {
+      reservingTalk = true;
+      talkNegotiations++;
+      if (soothingUntil > Date.now()) {
+        await active.setSoothingAudio();
+        soothingUntil = 0;
+      }
+    }
+    const guestSignal = guest && guestMediaSignal(guest.link);
+    const signal = guestSignal ? AbortSignal.any([request.signal, guestSignal]) : request.signal;
+    // A guest browser initiates ICE against the relay's loopback candidate.
+    // Ignore guest-supplied candidate destinations so signaling cannot make the relay probe the network.
+    if (guest) offer = offer?.replace(/^a=candidate:[^\r\n]*\r?\n?/gm, '');
+    const upstream = await active.request(media, signal, offer, guestSignal);
+    const contentType = upstream.headers.get('content-type') ?? '';
+    const validType = isSdp ? contentType === 'application/sdp' :
+      /^video\/mp4(?:;\s*codecs="[a-zA-Z0-9., ]+")?$/.test(contentType);
+    if (!upstream.ok || !upstream.body || !validType) {
+      await upstream.body?.cancel();
+      return respond(res, 502, { error: 'The live feed is unavailable.' });
+    }
+
+    const headers = {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (isSdp) {
+      const answer = await upstream.text();
+      signal.throwIfAborted();
+      res.writeHead(upstream.status, headers).end(answer);
+    } else {
+      clearTimeout(timeout);
+      res.writeHead(200, headers).flushHeaders();
+      await pipeline(Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]), res,
+        { signal: request.signal });
+    }
+  } catch {
+    if (res.headersSent) res.destroy();
+    else if (!res.destroyed) respond(res, 502, { error: 'The live feed is unavailable.' });
+  } finally {
+    clearTimeout(timeout);
+    request.signal.removeEventListener('abort', stopUpload);
+    res.off('close', abort);
+    liveRequests.delete(request);
+    if (reservingTalk) talkNegotiations--;
+  }
+}
+
+async function sendFile(req: IncomingMessage, res: ServerResponse, path: string) {
+  const file = await stat(path).catch(() => null);
+  if (!file?.isFile()) return respond(res, 404, { error: 'File unavailable.' });
+  const headers: Record<string, string | number> = {
+    'Content-Type': mime[extname(path)] ?? 'application/octet-stream',
+    'Content-Length': file.size,
+    'Accept-Ranges': 'bytes',
+  };
+  if (path === modelClip && modelClip !== fixture) headers['Cache-Control'] = 'no-store';
+  let start = 0;
+  let end = file.size - 1;
+  if (req.headers.range) {
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+    if (range?.[1]) {
+      start = Number(range[1]);
+      if (range[2]) end = Math.min(end, Number(range[2]));
+    } else if (range?.[2]) {
+      start = Math.max(0, file.size - Number(range[2]));
+    }
+    if (!range || (!range[1] && !range[2]) || start > end || !Number.isSafeInteger(start)) {
+      res.writeHead(416, { 'Content-Range': 'bytes */' + file.size }).end();
+      return;
+    }
+    headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + file.size;
+    headers['Content-Length'] = end - start + 1;
+  }
+  res.writeHead(req.headers.range ? 206 : 200, headers);
+  if (req.method === 'HEAD' || file.size === 0) return res.end();
+  const stream = createReadStream(path, { start, end });
+  stream.once('error', () => res.destroy());
+  res.once('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
+
+const nurseryRoutes: Record<string, readonly string[]> = {
+  '/api/nursery/config': ['GET', 'POST'],
+  '/api/nursery/sleep': ['GET'],
+  '/api/nursery/climate': ['GET', 'POST'],
+  '/api/nursery/audit': ['GET'],
+  '/api/nursery/gestures': ['GET'],
+  '/api/guests': ['GET', 'POST'],
+  '/api/guests/revoke': ['POST'],
+};
+
+function selectedNurseryCamera(url: URL) {
+  const id = url.searchParams.get('id') ?? activeCameraId ?? cameras.selectedId;
+  if (!id || !cameras.profile(id)) throw new ThinginoError(404, 'Choose a saved camera.');
+  return id;
+}
+
+async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL) {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const write = req.method === 'POST';
+  if (!sameOrigin(req) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Open nursery settings from the local viewer.' });
+  }
+  const methods = nurseryRoutes[url.pathname];
+  if (!methods || !Object.hasOwn(nurseryRoutes, url.pathname)) return respond(res, 404, { error: 'Nursery endpoint unavailable.' });
+  if (!methods.includes(req.method ?? '')) {
+    res.setHeader('Allow', methods.join(', '));
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+  try {
+    switch (url.pathname) {
+      case '/api/nursery/config': {
+        const id = selectedNurseryCamera(url);
+        if (!write) return respond(res, 200, nurseryConfigs.get(id));
+        const body = await readCameraBody(req);
+        const config = await nurseryConfigs.update(id, body);
+        if (activeCameraId === id) {
+          if (nursery?.setConfig(config)) session?.setDetector(modelFor(config.cribRoi));
+          publish();
+        }
+        return respond(res, 200, config);
+      }
+      case '/api/nursery/sleep': {
+        const cameraId = selectedNurseryCamera(url);
+        const hours = Number(url.searchParams.get('hours') ?? 12);
+        if (!Number.isFinite(hours) || hours <= 0 || hours > 336) throw new ThinginoError(400, 'Choose a sleep window up to 14 days.');
+        const entries = await sleepLog.read(cameraId);
+        const end = Date.now();
+        return respond(res, 200, summarizeSleep(entries, end - hours * 3_600_000, end));
+      }
+      case '/api/nursery/climate': {
+        if (!write) return respond(res, 200, climate.latest());
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('Enter a climate reading.');
+        const reading = body as NurseryClimateReading;
+        const { source, recordedAt } = reading;
+        if ((source !== undefined && (typeof source !== 'string' || source.length > 128 || /\p{Cc}/u.test(source))) ||
+            (recordedAt !== undefined && (typeof recordedAt !== 'string' || Date.parse(recordedAt) > Date.now() + 60_000))) {
+          throw new TypeError('Check the climate reading source and time.');
+        }
+        const cameraId = url.searchParams.has('id') ? selectedNurseryCamera(url) : activeCameraId ?? cameras.selectedId;
+        const result = climate.update(reading);
+        if (cameraId) recordSleep(cameraId, 'climate', { timestamp: result.recordedAt,
+          tempF: result.tempF, humidityPct: result.humidityPct });
+        publish();
+        return respond(res, 200, result);
+      }
+      case '/api/nursery/audit': {
+        const limit = Number(url.searchParams.get('limit') ?? 50);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new ThinginoError(400, 'Choose between 1 and 500 entries.');
+        return respond(res, 200, { entries: auditLog.recent(limit) });
+      }
+      case '/api/nursery/gestures':
+        return respond(res, 200, { available: process.platform === 'darwin', catalog: GESTURE_CATALOG });
+      case '/api/guests': {
+        if (!write) return respond(res, 200, { links: guestLinks.list() });
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('Enter guest link details.');
+        const { label, cameraId, ttlMinutes } = body as { label: string; cameraId: string; ttlMinutes: number };
+        if (typeof cameraId !== 'string' || !cameras.profile(cameraId)) throw new ThinginoError(404, 'Choose a saved camera.');
+        const { token, ...created } = guestLinks.create({ label, cameraId, ttlMinutes });
+        recordAudit({ kind: 'guest_link_created', actor: 'Local viewer', detail: created.label, cameraId });
+        return respond(res, 201, { link: { ...created, activeViewers: 0 }, guestUrl: url.origin + '/guest/' + token });
+      }
+      case '/api/guests/revoke': {
+        const link = guestLinks.list().find(({ id }) => id === url.searchParams.get('id'));
+        if (!link || !guestLinks.revoke(link.id)) throw new ThinginoError(404, 'Guest link unavailable.');
+        recordAudit({ kind: 'guest_link_revoked', actor: 'Local viewer', detail: link.label, cameraId: link.cameraId });
+        publish();
+        return respond(res, 200, { revoked: true });
+      }
+    }
+  } catch (error) {
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    if ((error as NodeJS.ErrnoException).code) throw error;
+    return respond(res, 400, { error: error instanceof Error ? error.message : 'Check the nursery settings.' });
+  }
+}
+
+function sendGuestSnapshot(client: ServerResponse, token: string, link: GuestLinkAccess, view: MonitorSnapshot) {
+  const camera = cameras.profile(link.cameraId);
+  const active = camera?.id === activeCameraId && view.input === 'rtsp';
+  const guest: GuestSnapshot = {
+    status: active ? view.status : 'offline',
+    cameraName: camera?.name ?? 'Nursery camera',
+    position: active && view.status === 'online' ? view.reading?.position ?? null : null,
+    ...(active && canStream(view) && { liveVideoUrls: { webrtc: '/api/guest/webrtc?token=' + token } }),
+  };
+  sendSnapshot(client, 'data: ' + JSON.stringify(guest) + '\n\n');
+}
+
+async function handleGuest(req: IncomingMessage, res: ServerResponse, url: URL) {
+  const page = url.pathname.startsWith('/guest/');
+  const stream = url.pathname === '/api/guest/stream';
+  const webrtc = url.pathname === '/api/guest/webrtc';
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (!page && !stream && !webrtc) return respond(res, 404, { error: 'Guest endpoint unavailable.' });
+  const method = webrtc ? 'POST' : 'GET';
+  if (req.method !== method) {
+    res.setHeader('Allow', method);
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+  if (!page && (!sameOrigin(req) || (webrtc && !localViewer(req)))) {
+    return respond(res, 403, { error: 'Open the guest feed from the shared link.' });
+  }
+  const token = (page ? url.pathname.slice('/guest/'.length) : url.searchParams.get('token')) ?? '';
+  const link = guestLinks.verify(token);
+  if (page) {
+    res.setHeader('Content-Security-Policy', [
+      "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self' data:",
+      "img-src 'self' data:", 'connect-src ' + url.origin + '/api/guest/stream ' + url.origin + '/api/guest/webrtc',
+      "media-src blob:", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'",
+    ].join('; '));
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), display-capture=()');
+    if (!link || !cameras.profile(link.cameraId)) {
+      return res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' }).end(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+        '<title>Cunea guest link</title><body style="font:1rem system-ui;background:#f5f4f8;color:#252130;padding:clamp(1rem,8vw,5rem)">' +
+        '<main><h1>This guest link is unavailable</h1><p>Ask the person who shared it for a new link.</p></main></body></html>');
+    }
+    return respond(res, 200, { stream: '/api/guest/stream?token=' + encodeURIComponent(token),
+      webrtc: '/api/guest/webrtc?token=' + encodeURIComponent(token) });
+  }
+  if (!link || !cameras.profile(link.cameraId)) return respond(res, 403, { error: 'This guest link is unavailable.' });
+  if (webrtc) {
+    if (link.cameraId !== activeCameraId) return respond(res, 403, { error: 'This guest camera is unavailable.' });
+    return proxyLive(req, res, 'webrtc', { link, token });
+  }
+  const release = guestLinks.trackViewer(link.id);
+  const disconnect = () => {
+    guestClients.delete(res);
+    res.end();
+  };
+  res.once('close', () => {
+    guestClients.delete(res);
+    release.signal.removeEventListener('abort', disconnect);
+    release();
+    if (!Array.from(guestClients.values()).some((client) => client.link.id === link.id)) stopGuestMedia(link.id);
+    if (!shutdown.signal.aborted) publish();
+  });
+  release.signal.addEventListener('abort', disconnect, { once: true });
+  recordAudit({ kind: 'guest_viewer_connected', actor: link.label, cameraId: link.cameraId });
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
+  guestClients.set(res, { token, link });
+  publish();
+}
+
+async function handle(req: IncomingMessage, res: ServerResponse) {
+  const host = req.headers.host;
+  if (host !== '127.0.0.1:' + port && host !== 'localhost:' + port) {
+    return respond(res, 403, { error: 'Open the viewer on localhost.' });
+  }
+  const url = new URL(req.url ?? '/', 'http://' + host);
+  if (url.origin !== 'http://' + host) return respond(res, 403, { error: 'Open the viewer on localhost.' });
+  if (url.pathname.startsWith('/guest/') || url.pathname.startsWith('/api/guest/')) return handleGuest(req, res, url);
+  if (url.pathname.startsWith('/api/nursery/') || url.pathname === '/api/guests' || url.pathname.startsWith('/api/guests/')) {
+    return handleNursery(req, res, url);
+  }
+  if (url.pathname === '/api/snapshots' || url.pathname.startsWith('/api/snapshots/')) {
+    return handleSnapshots(req, res, url);
+  }
+  if (url.pathname.startsWith('/api/camera/')) return handleCamera(req, res, url);
+  if (url.pathname === liveVideoUrls.webrtc) return proxyLive(req, res, 'webrtc');
+  if (url.pathname === liveVideoUrls.mp4) return proxyLive(req, res, 'mp4');
+  if (url.pathname === liveVideoUrls.talk) return proxyLive(req, res, 'talk');
+  if (url.pathname === '/api/audio/toggle') {
+    if (req.method !== 'POST') return respond(res, 405, { error: 'Method unavailable.' });
+    if (!localViewer(req)) return respond(res, 403, { error: 'Change cry alerts from the local viewer.' });
+    try {
+      audioEnabled = enabledSetting(await readCameraBody(req));
+      session?.setAudioEnabled(audioEnabled);
+      publish();
+      return respond(res, 200, snapshot());
+    } catch (error) {
+      if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+      throw error;
+    }
+  }
+  if (req.method === 'POST' && (url.pathname === '/api/run' || url.pathname === '/api/pause' || url.pathname === '/api/resume' || url.pathname === '/api/stop')) {
+    if (!localViewer(req)) {
+      return respond(res, 403, { error: 'Control monitoring from the local viewer.' });
+    }
+    if (url.pathname === '/api/pause') {
+      session?.pause();
+      soothingUntil = 0;
+      void router?.setSoothingAudio().catch(() => undefined);
+      return respond(res, 200, snapshot());
+    }
+    if (url.pathname === '/api/resume') {
+      session?.resume();
+      return respond(res, 200, snapshot());
+    }
+    if (url.pathname === '/api/stop') {
+      stopPlayback();
+      publish();
+      return respond(res, 200, snapshot());
+    }
+    const mode = url.searchParams.get('mode');
+    if (mode === 'test' || (mode === 'model' && baseModelDetector)) {
+      const path = mode === 'test' ? fixture : modelClip;
+      const labels = mode === 'model' && process.env.EVAL_LABELS_PATH
+        ? parseLabels(await readFile(resolve(process.env.EVAL_LABELS_PATH), 'utf8')) : null;
+      stopPlayback();
+      return respond(res, 201, start(mode, { kind: 'clip', path }, labels));
+    }
+    return respond(res, 400, { error: 'Select a configured detector.' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return respond(res, 405, { error: 'Method unavailable.' });
+  switch (url.pathname) {
+    case '/api/alerts/history':
+      return respond(res, 200, alerts.history());
+    case '/api/stream':
+      if (!sameOrigin(req)) return respond(res, 403, { error: 'Open the local viewer.' });
+      if (req.method === 'HEAD') return res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end();
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        Connection: 'keep-alive',
+      });
+      res.write('retry: 1000\ndata: ' + JSON.stringify(snapshot()) + '\n\n');
+      recordAudit({ kind: 'viewer_connected', actor: 'Local viewer', cameraId: activeCameraId });
+      clients.add(res);
+      res.once('close', () => clients.delete(res));
+      return;
+    case '/media/live.jpg': {
+      const frame = session?.liveFrame();
+      if (!frame) return respond(res, 404, { error: 'Waiting for a fresh frame.' });
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'Content-Length': frame.length,
+      });
+      return res.end(req.method === 'HEAD' ? undefined : frame);
+    }
+    case '/media/staged-roll.mp4':
+      return sendFile(req, res, fixture);
+    case '/media/poster.jpg':
+      return sendFile(req, res, poster);
+    case '/media/model.mp4':
+      return sendFile(req, res, modelClip);
+    default: return respond(res, 404, { error: 'Route unavailable.' });
+  }
+}
+
+function integer(name: string, fallback: number, min: number, max: number) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(name + ' must be an integer from ' + min + ' to ' + max + '.');
+  }
+  return value;
+}
+
+const heartbeat = setInterval(publish, 1_000);
+const server = createServer((req, res) => {
+  void handle(req, res).catch(() => {
+    if (res.headersSent) res.destroy();
+    else respond(res, 500, { error: 'The monitor could not serve this request.' });
+  });
+});
+const shutdown = new AbortController();
+function close() {
+  shutdown.abort();
+  clearInterval(heartbeat);
+  stopPlayback();
+  for (const client of clients) client.end();
+  for (const client of guestClients.keys()) client.end();
+  server.close();
+  server.closeAllConnections();
+}
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, close);
+}
+server.once('error', () => {
+  console.error('The Cunea monitor could not listen on 127.0.0.1:' + port);
+  process.exitCode = 1;
+  close();
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('Cunea monitor is available at http://127.0.0.1:' + port);
+  if (startupId) {
+    void watchCamera(startupId, {}).catch((error: unknown) => {
+      if (startupCamera?.id !== startupId) return;
+      startupCamera = {
+        id: startupId,
+        error: error instanceof ThinginoError ? error.message : 'The camera could not start. Try reconnecting.',
+        needsPassword: error instanceof ThinginoError && error.status === 401,
+      };
+      publish();
+    });
+  }
+});

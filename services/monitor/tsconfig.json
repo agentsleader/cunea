@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "types": ["node"],
+    "erasableSyntaxOnly": true
+  },
+  "include": ["src", "test"]
+}

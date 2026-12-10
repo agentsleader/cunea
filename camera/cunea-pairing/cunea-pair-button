@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+umask 077
+
+window=/run/cunea-pair-window
+pending=$(mktemp "$window.new.XXXXXX")
+trap 'rm -f "$pending"' EXIT
+trap 'exit 1' HUP INT TERM
+
+now=$(date +%s)
+printf '%s\n' "$((now + 30))" >"$pending"
+chmod 600 "$pending"
+mv -f "$pending" "$window"
+
+if command -v play >/dev/null 2>&1; then
+    play /usr/share/sounds/chime_3.opus </dev/null >/dev/null 2>&1 || :
+fi

@@ -1,0 +1,7 @@
+{
+  "name": "@cunea/monitor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@cunea/shared": "0.1.0" }
+}
