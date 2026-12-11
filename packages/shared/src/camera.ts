@@ -173,6 +173,11 @@ export interface CameraNurseryState {
   rtspTls: CameraSwitchState;
 }
 
+export interface CameraQuickControlState
+  extends Pick<CameraNurseryState, 'privacy' | 'nightlight' | 'statusLed' | 'zoom'> {
+  daynight?: CameraDayNightConfig;
+}
+
 export interface CameraTlsPinStatus {
   host: string;
   pinned: boolean;

@@ -55,7 +55,9 @@ export class MonitorSession {
   private processing = false;
   private disposed = false;
   private paused = false;
+  private resuming = false;
   private reachedEnd = false;
+  private sampleMs: number;
   private clipTime?: { startedAt: number; frameMs: number };
   private preview?: Buffer;
   private audio?: AudioMonitor;
@@ -64,6 +66,7 @@ export class MonitorSession {
 
   constructor(options: SessionOptions, publish: () => void) {
     this.options = options;
+    this.sampleMs = options.sampleMs;
     this.detector = options.detector;
     this.publish = publish;
     this.audioEnabled = options.audioEnabled ?? true;
@@ -90,8 +93,12 @@ export class MonitorSession {
 
     this.watchdog = setInterval(() => {
       if (!this.stopFrames || this.paused) return;
-      const { state } = advance(this.state, { type: 'tick', now: performance.now() }, this.options.config);
+      const effectiveConfig = this.resuming && this.state.status === 'connecting'
+        ? { ...this.options.config, stallMs: Math.max(this.options.config.stallMs, 8_000) }
+        : this.options.config;
+      const { state } = advance(this.state, { type: 'tick', now: performance.now() }, effectiveConfig);
       if (state !== this.state && state.status === 'offline') {
+        this.resuming = false;
         this.state = state;
         this.onOffline();
       } else if (state.status === 'offline' && state.lastProgressAt !== null &&
@@ -122,6 +129,7 @@ export class MonitorSession {
   pause() {
     if (this.disposed || this.paused || this.view.finished) return;
     this.paused = true;
+    this.resuming = false;
     clearTimeout(this.retry);
     this.retry = undefined;
     this.stopFrames?.();
@@ -136,6 +144,8 @@ export class MonitorSession {
   resume() {
     if (this.disposed || !this.paused || this.view.finished) return;
     this.paused = false;
+    this.resuming = this.options.input.kind === 'rtsp';
+    this.state = initialState;
     this.connect();
     this.publish();
   }
@@ -151,6 +161,7 @@ export class MonitorSession {
 
   dispose() {
     this.disposed = true;
+    this.resuming = false;
     if (this.loggedPosition !== undefined) this.logPosition(UNKNOWN_POSITION);
     clearInterval(this.watchdog);
     clearTimeout(this.retry);
@@ -170,6 +181,20 @@ export class MonitorSession {
     this.detectorWork = new AbortController();
     this.detector = detector;
     this.pending = undefined;
+  }
+
+  setSampling(sampleMs: number, previewOnly: boolean) {
+    if (this.options.input.kind !== 'rtsp') return;
+    if (this.sampleMs === sampleMs && Boolean(this.options.input.previewOnly) === previewOnly) return;
+    this.sampleMs = sampleMs;
+    this.options = { ...this.options, input: { ...this.options.input, previewOnly } };
+    if (!this.disposed && !this.paused && this.stopFrames) {
+      this.stopFrames();
+      this.stopFrames = undefined;
+      this.analysis.abort();
+      this.pending = undefined;
+      this.connect();
+    }
   }
 
   addNurseryEvent(event: RollEvent) {
@@ -213,10 +238,11 @@ export class MonitorSession {
     // A reconnect gives FFmpeg the full probe budget if the fast path stalled.
     const source = this.state.status === 'offline' && input.kind === 'rtsp' && input.fastProbe
       ? { ...input, fastProbe: false } : input;
-    this.stopFrames = readFrames(source, this.options.sampleMs, (frame) => {
+    this.stopFrames = readFrames(source, this.sampleMs, (frame) => {
       const now = performance.now();
       const { state } = advance(this.state, { type: 'frame', frameMs: frame.frameMs, now }, this.options.config);
       if (state === this.state) return;
+      this.resuming = false;
       const reconnected = this.state.status === 'offline';
       this.state = state;
       if (reconnected) this.syncAudio();

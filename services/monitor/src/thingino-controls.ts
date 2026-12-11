@@ -1,7 +1,7 @@
-import type { CameraNurseryState, SoothingSoundKind } from '@cunea/shared';
+import type { CameraDayNightConfig, CameraNurseryState, CameraQuickControlState, SoothingSoundKind } from '@cunea/shared';
 import { ThinginoError } from './thingino.ts';
 
-export type { CameraNurseryState };
+export type { CameraNurseryState, CameraQuickControlState };
 
 export type ThinginoControlsRequest = (path: string, options: RequestInit) => Promise<Response>;
 export type CameraImagePatch = Partial<Pick<CameraNurseryState['image'], 'hflip' | 'vflip' | 'osdEnabled'>>;
@@ -124,10 +124,41 @@ async function runBounded<T>(tasks: ReadonlyArray<() => Promise<T>>, concurrency
 
 export class ThinginoControlsClient {
   readonly #request: ThinginoControlsRequest;
+  readonly #onRaptorDayNight?: (config: CameraDayNightConfig) => void;
   #pending: Promise<void> = Promise.resolve();
 
-  constructor(request: ThinginoControlsRequest) {
+  constructor(request: ThinginoControlsRequest, onRaptorDayNight?: (config: CameraDayNightConfig) => void) {
     this.#request = request;
+    this.#onRaptorDayNight = onRaptorDayNight;
+  }
+
+  async getQuickState(): Promise<CameraQuickControlState> {
+    await this.#pending;
+    const [config, heartbeat, gpio] = await runBounded<JsonObject | undefined>([
+      () => this.#read(agent(CONFIG)),
+      () => this.#read(agent(HEARTBEAT)),
+      () => this.#read(GPIO_CONFIG),
+    ], 3);
+    const colors = statusColors(gpio);
+    const statusLed = object(gpio?.led)?.startup_indicator;
+    const dn = object(config?.daynight);
+    const daynight: CameraDayNightConfig | undefined = dn
+      ? {
+          ...(typeof dn.enabled === 'boolean' && { enabled: dn.enabled }),
+          force_mode: dn.force_mode === 'day' || dn.force_mode === 'night' ? dn.force_mode : '',
+        }
+      : undefined;
+    if (daynight && object(config?.backend)?.name === 'raptor') {
+      this.#onRaptorDayNight?.(daynight);
+    }
+    return {
+      privacy: switchState(boolean(object(config?.privacy)?.enabled)),
+      nightlight: switchState(boolean(heartbeat?.white_state)),
+      statusLed: { supported: colors.blue || colors.red, enabled: (colors.blue || colors.red) &&
+        typeof statusLed === 'string' && statusLed !== 'off' && statusLed !== '' },
+      zoom: { supported: true, factor: 1000 },
+      ...(daynight && { daynight }),
+    };
   }
 
   async getNurseryState(): Promise<CameraNurseryState> {
@@ -227,14 +258,16 @@ export class ThinginoControlsClient {
   async setNightlight(enabled: boolean): Promise<void> {
     requireBoolean(enabled, 'Nightlight');
     return this.#write(async () => {
-      const before = await this.#read(agent(HEARTBEAT));
-      if (boolean(before?.white_state) === undefined) throw unsupported();
       const request = jsonOptions('POST', { cmd: 'white', val: enabled ? 1 : 0 });
-      // json-imp.cgi's no-message success reply is malformed JSON. Check the actual GPIO readback.
+      // json-imp.cgi's no-message success reply omits the closing brace (`{"code":200,"result":"success","message":""\n`).
+      // Avoid calling agent/heartbeat before/after because json-imp invalidates agentctl cache (~1.6s per cold read).
       const response = await this.#exchange('/x/json-imp.cgi', { ...request, body: `${request.body}\n` });
-      await response.body?.cancel().catch(() => undefined);
-      if (this.#missing(response.status)) throw unsupported();
-      if (!response.ok || boolean((await this.#read(agent(HEARTBEAT)))?.white_state) !== enabled) throw firmwareError();
+      if (this.#missing(response.status)) {
+        await response.body?.cancel().catch(() => undefined);
+        throw unsupported();
+      }
+      const text = await response.text().catch(() => '');
+      if (!response.ok || !text.includes('"result":"success"')) throw firmwareError();
     });
   }
 

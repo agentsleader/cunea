@@ -200,11 +200,13 @@ let startingCamera: { id?: string; controller: AbortController } | undefined;
 const startupId = cameras.startupId() ?? cameras.selectedId;
 let startupCamera: MonitorSnapshot['startupCamera'] = startupId ? { id: startupId } : undefined;
 const clients = new Set<ServerResponse>();
+let lastPublishedJson = '';
+let lastClientPingAt = 0;
 const pairedRequests = new WeakSet<IncomingMessage>();
 const mobileResponses = new Map<string, Set<ServerResponse>>();
 const mobileTryLimits = new Map<string, number>();
 let mobileTries = 0;
-const guestClients = new Map<ServerResponse, { token: string; link: GuestLinkAccess }>();
+const guestClients = new Map<ServerResponse, { token: string; link: GuestLinkAccess; lastJson?: string }>();
 const guestMedia = new Map<string, { controller: AbortController; timer: NodeJS.Timeout }>();
 const liveRequests = new Set<AbortController>();
 const liveVideoUrls = { webrtc: '/api/live/webrtc', mp4: '/api/live/mp4', talk: '/api/live/talk' };
@@ -299,10 +301,21 @@ function publish() {
   homeAssistant?.publishSnapshot(view);
   if ((liveRequests.size || guestMedia.size) && !canStream(view)) stopLiveRequests();
   if (clients.size) {
-    const message = 'data: ' + JSON.stringify(view) + '\n\n';
-    for (const client of clients) sendSnapshot(client, message);
+    const json = JSON.stringify(view);
+    const now = Date.now();
+    if (json !== lastPublishedJson) {
+      lastPublishedJson = json;
+      lastClientPingAt = now;
+      const message = 'data: ' + json + '\n\n';
+      for (const client of clients) sendSnapshot(client, message);
+    } else if (now - lastClientPingAt >= 2_000) {
+      lastClientPingAt = now;
+      for (const client of clients) sendSnapshot(client, 'event: ping\ndata:\n\n');
+    }
+  } else {
+    lastPublishedJson = '';
   }
-  for (const [client, { token, link }] of guestClients) sendGuestSnapshot(client, token, link, view);
+  for (const [client, entry] of guestClients) sendGuestSnapshot(client, entry, view);
 }
 
 function clearPlayback() {
@@ -340,11 +353,23 @@ function stopPlayback() {
   clearPlayback();
 }
 
+function liveSampling(detector: unknown, gesturesEnabled?: boolean) {
+  const previewOnly = !detector && !gesturesEnabled;
+  const effectiveSampleMs = previewOnly && !process.env.SAMPLE_MS
+    ? Math.min(1_000, Math.floor(config.stallMs / 2))
+    : sampleMs;
+  return { previewOnly, effectiveSampleMs };
+}
+
 function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['rollWindows'] = null) {
   const isTest = mode === 'test';
   const id = input.kind === 'rtsp' ? activeCameraId : undefined;
   const nurseryConfig = id ? nurseryConfigs.get(id) : undefined;
   const detector = isTest ? new SimulatedDetector() : modelFor(nurseryConfig?.cribRoi);
+  const sampling = !isTest && input.kind === 'rtsp'
+    ? liveSampling(detector, nurseryConfig?.gesturesEnabled)
+    : undefined;
+  const sessionInput = sampling && input.kind === 'rtsp' ? { ...input, previewOnly: sampling.previewOnly } : input;
   const monitoring = id && nurseryConfig && input.kind === 'rtsp' ? new NurseryMonitor({
     config: nurseryConfig, model: baseModelDetector, sampleMs, publish, rtspUrl: input.url,
     onGesture: (event, signal) => handleGesture(id, input.url, event, signal),
@@ -358,8 +383,8 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
   if (input.kind === 'rtsp') activeRtsp = { url: input.url, lifetime: new AbortController() };
   refreshSoundRecommendation(id ?? cameras.selectedId);
   session = new MonitorSession({
-    mode, detector, input, config,
-    sampleMs: isTest ? 500 : sampleMs,
+    mode, detector, input: sessionInput, config,
+    sampleMs: isTest ? 500 : sampling?.effectiveSampleMs ?? sampleMs,
     modelAvailable: ready.modelAvailable,
     modelInput: input.kind,
     mediaUrl: isTest ? '/media/staged-roll.mp4' : input.kind === 'clip' ? '/media/model.mp4' : '/media/live.jpg',
@@ -954,7 +979,11 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
     }
     if (path.startsWith('/api/camera/controls')) {
       const controls = camera.controls;
-      if (req.method === 'GET') return respond(res, 200, await controls.getNurseryState());
+      if (req.method === 'GET') {
+        return respond(res, 200, url.searchParams.get('quick') === '1'
+          ? await controls.getQuickState()
+          : await controls.getNurseryState());
+      }
       const body = await readCameraBody(req);
       switch (path) {
         case '/api/camera/controls/privacy': {
@@ -1532,7 +1561,10 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
         const body = await readCameraBody(req);
         const config = await nurseryConfigs.update(id, body);
         if (activeCameraId === id) {
-          if (nursery?.setConfig(config)) session?.setDetector(modelFor(config.cribRoi));
+          const detector = modelFor(config.cribRoi);
+          if (nursery?.setConfig(config)) session?.setDetector(detector);
+          const { previewOnly, effectiveSampleMs } = liveSampling(detector, config.gesturesEnabled);
+          session?.setSampling(effectiveSampleMs, previewOnly);
           publish();
         }
         return respond(res, 200, config);
@@ -1802,7 +1834,12 @@ async function handleSpatial(req: IncomingMessage, res: ServerResponse, url: URL
   return respond(res, 404, { error: 'Spatial endpoint unavailable.' });
 }
 
-function sendGuestSnapshot(client: ServerResponse, token: string, link: GuestLinkAccess, view: MonitorSnapshot) {
+function sendGuestSnapshot(
+  client: ServerResponse,
+  entry: { token: string; link: GuestLinkAccess; lastJson?: string },
+  view: MonitorSnapshot,
+) {
+  const { token, link } = entry;
   const camera = cameras.profile(link.cameraId);
   const active = camera?.id === activeCameraId && view.input === 'rtsp';
   const guest: GuestSnapshot = {
@@ -1811,7 +1848,10 @@ function sendGuestSnapshot(client: ServerResponse, token: string, link: GuestLin
     position: active && view.status === 'online' ? view.reading?.position ?? null : null,
     ...(active && canStream(view) && { liveVideoUrls: { webrtc: '/api/guest/webrtc?token=' + token } }),
   };
-  sendSnapshot(client, 'data: ' + JSON.stringify(guest) + '\n\n');
+  const guestJson = JSON.stringify(guest);
+  if (guestJson === entry.lastJson) return;
+  entry.lastJson = guestJson;
+  sendSnapshot(client, 'data: ' + guestJson + '\n\n');
 }
 
 async function handleGuest(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -2148,10 +2188,18 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         'Cache-Control': 'no-store',
         Connection: 'keep-alive',
       });
-      res.write('retry: 1000\ndata: ' + JSON.stringify(snapshot()) + '\n\n');
+      const initialJson = JSON.stringify(snapshot());
+      if (!clients.size) {
+        lastPublishedJson = initialJson;
+        lastClientPingAt = Date.now();
+      }
+      res.write('retry: 1000\ndata: ' + initialJson + '\n\n');
       recordAudit({ kind: 'viewer_connected', actor: 'Local viewer', cameraId: activeCameraId });
       clients.add(res);
-      res.once('close', () => clients.delete(res));
+      res.once('close', () => {
+        clients.delete(res);
+        if (!clients.size) lastPublishedJson = '';
+      });
       return;
     case '/media/live.jpg': {
       const frame = session?.liveFrame();

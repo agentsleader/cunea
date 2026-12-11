@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { VideoFrame } from './detectors.ts';
 
-export type VideoInput = { kind: 'clip'; path: string } | { kind: 'rtsp'; url: string; fastProbe?: boolean; fullResolution?: boolean };
+export type VideoInput =
+  | { kind: 'clip'; path: string }
+  | { kind: 'rtsp'; url: string; fastProbe?: boolean; fullResolution?: boolean; previewOnly?: boolean };
 
 const jpegStart = Buffer.from([0xff, 0xd8]);
 const jpegEnd = Buffer.from([0xff, 0xd9]);
@@ -13,24 +15,28 @@ export function readFrames(
   onFrame: (frame: VideoFrame) => void,
   onClose: (complete: boolean) => void,
 ): () => void {
+  const previewOnly = input.kind === 'rtsp' && Boolean(input.previewOnly) && !input.fullResolution;
   const sourceArgs = input.kind === 'clip'
     ? ['-re', '-i', input.path]
     : ['-rtsp_transport', 'tcp', '-timeout', '15000000',
        ...(input.fastProbe
-         ? ['-analyzeduration', '100000', '-probesize', '65536', '-thread_type', 'slice']
+         ? ['-analyzeduration', '300000', '-probesize', '262144', '-thread_type', 'slice']
          : ['-analyzeduration', '1000000', '-probesize', '1000000']),
+       '-flags2', 'fast',
        '-i', input.url];
   // select preserves source PTS. An fps filter can invent timestamps for repeated frames.
   const filters = [
     'select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,' + (sampleMs / 1000) + ')',
-    ...(input.kind === 'rtsp' && input.fullResolution ? [] : ['scale=w=min(768\\,iw):h=-2']),
+    ...(input.kind === 'rtsp' && input.fullResolution
+      ? []
+      : [previewOnly ? 'scale=w=min(640\\,iw):h=-2:flags=fast_bilinear' : 'scale=w=min(768\\,iw):h=-2:flags=fast_bilinear']),
     'showinfo=checksum=0',
   ];
   const ffmpeg = spawn('ffmpeg', [
     '-hide_banner', '-nostdin', '-nostats',
     ...sourceArgs, '-map', '0:v:0', '-an', '-sn', '-dn',
     '-vf', filters.join(','), '-fps_mode', 'passthrough',
-    '-threads', '1', '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1',
+    '-threads', '1', '-c:v', 'mjpeg', '-q:v', previewOnly ? '6' : '4', '-f', 'image2pipe', 'pipe:1',
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
   let buffer: Buffer = Buffer.alloc(0);
@@ -60,7 +66,7 @@ export function readFrames(
   });
   ffmpeg.stdout.on('data', (chunk: Buffer) => {
     if (stopped) return;
-    buffer = Buffer.concat([buffer, chunk]);
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
     while (buffer.length) {
       const start = buffer.indexOf(jpegStart);
       if (start < 0) {
@@ -70,8 +76,14 @@ export function readFrames(
       if (start > 0) buffer = buffer.subarray(start);
       const end = buffer.indexOf(jpegEnd, 2);
       if (end < 0) break;
-      images.push(buffer.subarray(0, end + 2));
-      buffer = buffer.subarray(end + 2);
+      const frameEnd = end + 2;
+      if (frameEnd === buffer.length) {
+        images.push(buffer);
+        buffer = Buffer.alloc(0);
+        break;
+      }
+      images.push(Buffer.from(buffer.subarray(0, frameEnd)));
+      buffer = buffer.subarray(frameEnd);
     }
     flush();
   });

@@ -1,12 +1,13 @@
 import { lookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
-import type { ClientRequest, IncomingMessage, RequestOptions } from 'node:http';
+import type { Agent as HttpAgent, ClientRequest, IncomingMessage, RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIPv4 } from 'node:net';
 import type {
   CameraAuthMode, CameraDayNightConfig, CameraInterfaceName, CameraNetworkConfig,
   CameraNetworkPatch, CameraNetworkSaved, CameraScheme, CameraStatus, CameraWifiNetwork,
 } from '@cunea/shared';
+import { createKeepAliveHttpAgent } from './http-agent.ts';
 import { ThinginoControlsClient } from './thingino-controls.ts';
 import type { ThinginoControlsRequest } from './thingino-controls.ts';
 import { createPinnedTlsOptions } from './tls-pin.ts';
@@ -277,14 +278,21 @@ function checkStatus(response: CameraResponse) {
 export class ThinginoClient {
   readonly host: string;
   readonly scheme: CameraScheme;
-  readonly controls = new ThinginoControlsClient((path, init) => this.#requestControl(path, init));
+  readonly controls = new ThinginoControlsClient(
+    (path, init) => this.#requestControl(path, init),
+    (daynight) => this.#primeRaptorDayNight(daynight),
+  );
   readonly #request: CameraRequest;
   readonly #lookup: NonNullable<ThinginoOptions['lookup']>;
   readonly #pins?: CameraCertPins;
+  #httpAgent?: HttpAgent;
+  #lastResolvedIp?: string;
+  #dayNightQueue: Promise<unknown> = Promise.resolve();
   #auth?: Authentication;
   #revision = 0;
   #updatingNetwork = false;
   #raptorDayNight = false;
+  #lastRaptorDayNight?: CameraDayNightConfig;
 
   constructor(options: ThinginoOptions) {
     this.host = validateCameraHost(options.host);
@@ -379,6 +387,7 @@ export class ThinginoClient {
   logout(): CameraStatus {
     this.#revision++;
     this.#auth = undefined;
+    this.#resetHttpAgent(false);
     return this.#status();
   }
 
@@ -450,43 +459,61 @@ export class ThinginoClient {
   async updateDayNightConfig(value: unknown): Promise<CameraDayNightConfig> {
     const patch = dayNightConfig(value, 'patch');
     if (!Object.keys(patch).length) throw new ThinginoError(400, 'Enter at least one night vision change.');
-    const auth = await this.#currentAuth();
-    if (this.#raptorDayNight) return this.#updateRaptorDayNight(auth, patch);
-    const response = await this.#authenticatedExchange(auth, DAY_NIGHT, jsonPost({ daynight: patch }));
-    if (isMissingDayNightCgi(response)) {
-      this.#raptorDayNight = true;
-      return this.#updateRaptorDayNight(auth, patch);
+    const run = this.#dayNightQueue.then(async () => {
+      const auth = await this.#currentAuth();
+      if (this.#raptorDayNight) return this.#updateRaptorDayNight(auth, patch);
+      const response = await this.#authenticatedExchange(auth, DAY_NIGHT, jsonPost({ daynight: patch }));
+      if (isMissingDayNightCgi(response)) {
+        this.#raptorDayNight = true;
+        return this.#updateRaptorDayNight(auth, patch);
+      }
+      checkStatus(response);
+      const result = json(response);
+      if (Object.hasOwn(result, 'error')) throw invalidResponse();
+      if (!containsPatch(result, patch)) {
+        throw new ThinginoError(502, 'Thingino did not confirm the night vision changes.');
+      }
+      return dayNightConfig(result, 'read');
+    });
+    this.#dayNightQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  #primeRaptorDayNight(config: CameraDayNightConfig) {
+    this.#raptorDayNight = true;
+    this.#lastRaptorDayNight = config;
+  }
+
+  #getHttpAgent(): HttpAgent {
+    this.#httpAgent ??= createKeepAliveHttpAgent();
+    return this.#httpAgent;
+  }
+
+  #resetHttpAgent(destroyActive = true) {
+    const previous = this.#httpAgent;
+    this.#httpAgent = undefined;
+    this.#lastResolvedIp = undefined;
+    if (!previous) return;
+    if (destroyActive) {
+      previous.destroy();
+      return;
     }
-    checkStatus(response);
-    const result = json(response);
-    if (Object.hasOwn(result, 'error')) throw invalidResponse();
-    if (!containsPatch(result, patch)) {
-      throw new ThinginoError(502, 'Thingino did not confirm the night vision changes.');
+    for (const sockets of Object.values(previous.freeSockets)) {
+      for (const socket of sockets ?? []) socket.destroy();
     }
-    return dayNightConfig(result, 'read');
   }
 
   async #getRaptorDayNight(auth: Authentication): Promise<CameraDayNightConfig> {
     const config = json(await this.#send(auth, RAPTOR_CONFIG));
     const dn = isObject(config.daynight) ? config.daynight : undefined;
     if (!dn) throw invalidResponse();
-    let heartbeat: Record<string, unknown> | undefined;
-    try {
-      heartbeat = json(await this.#send(auth, RAPTOR_HEARTBEAT));
-    } catch {
-      // Heartbeat is optional for day/night config reads.
-    }
     const forceMode = dn.force_mode === 'day' || dn.force_mode === 'night' ? dn.force_mode : '';
-    const controls: NonNullable<CameraDayNightConfig['controls']> = {};
-    if (typeof heartbeat?.ircut_state === 'number' || typeof heartbeat?.ircut_state === 'boolean') controls.ircut = Boolean(heartbeat.ircut_state);
-    if (typeof heartbeat?.ir850_state === 'number' || typeof heartbeat?.ir850_state === 'boolean') controls.ir850 = Boolean(heartbeat.ir850_state);
-    if (typeof heartbeat?.ir940_state === 'number' || typeof heartbeat?.ir940_state === 'boolean') controls.ir940 = Boolean(heartbeat.ir940_state);
-    if (typeof heartbeat?.white_state === 'number' || typeof heartbeat?.white_state === 'boolean') controls.white = Boolean(heartbeat.white_state);
-    return {
+    const result: CameraDayNightConfig = {
       ...(typeof dn.enabled === 'boolean' && { enabled: dn.enabled }),
       force_mode: forceMode,
-      ...(Object.keys(controls).length > 0 && { controls }),
     };
+    this.#lastRaptorDayNight = result;
+    return result;
   }
 
   async #updateRaptorDayNight(auth: Authentication, patch: CameraDayNightConfig): Promise<CameraDayNightConfig> {
@@ -511,9 +538,17 @@ export class ThinginoClient {
         body: JSON.stringify(command) + '\n',
       });
       checkStatus(response);
+      if (!response.body.includes('"result":"success"')) {
+        throw new ThinginoError(502, 'Thingino did not confirm the night vision changes.');
+      }
     }
-    const updated = await this.#getRaptorDayNight(auth);
-    if (patch.force_mode !== undefined) updated.force_mode = patch.force_mode;
+    const previous = this.#lastRaptorDayNight;
+    const updated: CameraDayNightConfig = {
+      enabled: patch.force_mode === '' ? true : patch.force_mode ? false : (patch.enabled ?? previous?.enabled ?? true),
+      force_mode: patch.force_mode ?? (patch.enabled === true ? '' : previous?.force_mode ?? ''),
+      ...(patch.controls && { controls: { ...previous?.controls, ...patch.controls } }),
+    };
+    this.#lastRaptorDayNight = updated;
     return updated;
   }
 
@@ -625,13 +660,36 @@ export class ThinginoClient {
     }
   }
 
-  #exchange(path: string, init: RequestInit = {}): Promise<CameraResponse> {
+  async #exchange(path: string, init: RequestInit = {}): Promise<CameraResponse> {
     const payload = init.body == null ? undefined : String(init.body);
     const timeout = AbortSignal.timeout(path === WIFI_SCAN ? 15_000 : 6_000);
     const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
     const tls = this.scheme === 'https' && this.#pins?.get(this.host) &&
       createPinnedTlsOptions(this.host, this.#pins);
     const unavailable = () => new ThinginoError(502, 'Could not reach Thingino. Check the camera’s local connection.');
+    let validatedHttpIp: string | undefined;
+    if (this.scheme === 'http') {
+      if (isLanIp(this.host)) {
+        validatedHttpIp = this.host;
+      } else {
+        try {
+          validatedHttpIp = await resolveCameraAddress(this.host, this.#lookup);
+        } catch {
+          this.#resetHttpAgent();
+          throw unavailable();
+        }
+        if (signal.aborted) throw unavailable();
+        if (this.#lastResolvedIp && this.#lastResolvedIp !== validatedHttpIp) {
+          this.#resetHttpAgent();
+        }
+        this.#lastResolvedIp = validatedHttpIp;
+      }
+    }
+    const transportOptions = tls
+      ? tls
+      : this.scheme === 'https'
+        ? { agent: false as const, rejectUnauthorized: true }
+        : { agent: this.#getHttpAgent() };
     return new Promise((resolve, reject) => {
       const request = this.#request({
         hostname: this.host,
@@ -643,11 +701,15 @@ export class ThinginoClient {
           ...(payload !== undefined && { 'Content-Length': Buffer.byteLength(payload) }),
         },
         // A per-request TLS connection verifies the pin before writing credentials.
-        ...(tls ? tls : { agent: false, ...(this.scheme === 'https' && { rejectUnauthorized: true }) }),
+        ...transportOptions,
         family: 4,
         signal,
         // Resolve and validate the address used by this socket. Never follow redirects.
         lookup: (host, _options, callback) => {
+          if (validatedHttpIp) {
+            callback(null, validatedHttpIp, 4);
+            return;
+          }
           void resolveCameraAddress(host, this.#lookup).then(
             (address) => callback(null, address, 4), () => callback(unavailable(), '', 4));
         },

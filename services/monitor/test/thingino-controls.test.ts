@@ -95,6 +95,40 @@ test('reads the native Raptor configuration, leaves, runtime and CGI envelopes',
   assert.ok(calls.every(({ method, body }) => method === 'GET' && body === undefined));
 });
 
+test('getQuickState extracts daynight from config in a single pass and notifies Raptor priming', async () => {
+  const primed: unknown[] = [];
+  const { client } = camera((call) => {
+    if (call.route === '/api/v1/config') {
+      return Response.json({
+        ...routes['/api/v1/config'],
+        daynight: { enabled: true, force_mode: 'night' },
+      });
+    }
+    return readFixture(call);
+  });
+  const withHook = new ThinginoControlsClient(
+    (path, options) => {
+      const url = new URL(path, 'http://crib.local');
+      const route = url.pathname === '/x/agent.cgi' ? url.searchParams.get('agent_path')! : url.pathname + url.search;
+      if (route === '/api/v1/config') {
+        return Promise.resolve(Response.json({ ...routes['/api/v1/config'], daynight: { enabled: false, force_mode: 'day' } }));
+      }
+      const fixture = routes[route];
+      return Promise.resolve(fixture ? Response.json(fixture) : new Response(null, { status: 404 }));
+    },
+    (dn) => primed.push(dn),
+  );
+  const quick = await client.getQuickState();
+  assert.deepEqual(quick.daynight, { enabled: true, force_mode: 'night' });
+  assert.deepEqual(quick.privacy, { supported: true, enabled: true });
+  assert.deepEqual(quick.nightlight, { supported: true, enabled: true });
+  assert.deepEqual(quick.statusLed, { supported: true, enabled: true });
+
+  const primedQuick = await withHook.getQuickState();
+  assert.deepEqual(primedQuick.daynight, { enabled: false, force_mode: 'day' });
+  assert.deepEqual(primed, [{ enabled: false, force_mode: 'day' }]);
+});
+
 test('feature absence is independent across older builds and false settings remain supported', async () => {
   const { client } = camera((call) => {
     switch (call.route) {
@@ -157,7 +191,8 @@ test('white nightlight writes through json-imp and verifies the actual hardware 
   assert.equal(whiteState, 1);
   await client.setNightlight(false);
   assert.equal(whiteState, 0);
-  assert.equal(calls.filter(({ route }) => route === '/api/v1/runtime/heartbeat').length, 4);
+  assert.equal(calls.filter(({ route }) => route === '/x/json-imp.cgi').length, 2);
+  assert.equal(calls.filter(({ route }) => route === '/api/v1/runtime/heartbeat').length, 0);
 
   const noop = camera(({ route }) => route === '/x/json-imp.cgi' ? new Response('ignored') : Response.json({ white_state: 0 }));
   await assert.rejects(noop.client.setNightlight(true), { status: 502 });
