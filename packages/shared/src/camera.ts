@@ -181,6 +181,7 @@ export interface CameraTlsPinStatus {
 }
 
 export type SoothingSoundKind = 'white_noise' | 'shush' | 'lullaby' | 'stop';
+export type SoothingSelection = Exclude<SoothingSoundKind, 'stop'> | 'adaptive' | `clip:${string}`;
 
 export interface CribRoi { x: number; y: number; w: number; h: number }
 
@@ -195,8 +196,9 @@ export interface CameraNurseryConfig {
   cribRoi: CribRoi | null;
   parentAutoPause: { enabled: boolean; pauseMinutes: number };
   stirringGrace: { enabled: boolean; graceSeconds: number };
-  autoSoothe: { enabled: boolean; sound: Exclude<SoothingSoundKind, 'stop'>; durationSeconds: number };
+  autoSoothe: { enabled: boolean; sound: SoothingSelection; durationSeconds: number };
   gesturesEnabled: boolean;
+  breathingEnabled: boolean;
   customRules: CustomWatchRule[];
 }
 
@@ -237,7 +239,8 @@ export type GestureCatalog = Record<GestureEventSummary['gesture'], {
 
 export type AuditEventKind =
   | 'viewer_connected' | 'guest_link_created' | 'guest_viewer_connected' | 'guest_link_revoked'
-  | 'photo_taken' | 'camera_paired' | 'camera_unpaired' | 'privacy_toggled' | 'gesture_triggered';
+  | 'photo_taken' | 'camera_paired' | 'camera_unpaired' | 'privacy_toggled' | 'gesture_triggered'
+  | 'safe_sleep_checked' | 'voice_clip_saved' | 'voice_clip_deleted';
 
 export interface AuditEntry {
   kind: AuditEventKind;

@@ -12,6 +12,7 @@ export type { AuditEntry, AuditEventKind } from '@cunea/shared';
 const EVENT_KINDS = [
   'viewer_connected', 'guest_link_created', 'guest_viewer_connected', 'guest_link_revoked',
   'photo_taken', 'camera_paired', 'camera_unpaired', 'privacy_toggled', 'gesture_triggered',
+  'safe_sleep_checked', 'voice_clip_saved', 'voice_clip_deleted',
 ] as const;
 
 export interface AuditEvent {

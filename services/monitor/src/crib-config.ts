@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { writePrivateJson } from './camera-secrets.ts';
 
-import type { CameraNurseryConfig, CribRoi, CustomWatchRule } from '@cunea/shared';
+import type { CameraNurseryConfig, CribRoi, CustomWatchRule, SoothingSelection } from '@cunea/shared';
 export type { CameraNurseryConfig, CribRoi, CustomWatchRule } from '@cunea/shared';
 
 export const DEFAULT_NURSERY_CONFIG = Object.freeze({
@@ -12,6 +12,7 @@ export const DEFAULT_NURSERY_CONFIG = Object.freeze({
   stirringGrace: Object.freeze({ enabled: true, graceSeconds: 90 }),
   autoSoothe: Object.freeze({ enabled: false, sound: 'shush' as const, durationSeconds: 60 }),
   gesturesEnabled: false,
+  breathingEnabled: false,
   customRules: Object.freeze([]),
 });
 
@@ -61,10 +62,16 @@ function readRules(value: unknown): CustomWatchRule[] {
   });
 }
 
+export function isSoothingSelection(value: unknown): value is SoothingSelection {
+  return value === 'white_noise' || value === 'shush' || value === 'lullaby' || value === 'adaptive' ||
+    (typeof value === 'string' && /^clip:[a-f0-9-]{8,64}$/.test(value));
+}
+
 function readConfig(value: unknown, previous: CameraNurseryConfig | typeof DEFAULT_NURSERY_CONFIG): CameraNurseryConfig {
   const {
     cribRoi = previous.cribRoi, parentAutoPause = {}, stirringGrace = {}, autoSoothe = {},
     gesturesEnabled = previous.gesturesEnabled, customRules = previous.customRules,
+    breathingEnabled = previous.breathingEnabled,
   } = fields(value, Object.keys(DEFAULT_NURSERY_CONFIG), 'nursery configuration');
   const pause = { ...previous.parentAutoPause, ...fields(parentAutoPause, ['enabled', 'pauseMinutes'], 'parent auto-pause') };
   const grace = { ...previous.stirringGrace, ...fields(stirringGrace, ['enabled', 'graceSeconds'], 'stirring grace') };
@@ -72,13 +79,17 @@ function readConfig(value: unknown, previous: CameraNurseryConfig | typeof DEFAU
   if (typeof pause.enabled !== 'boolean' || !isDuration(pause.pauseMinutes)) throw new Error('Invalid parent auto-pause.');
   if (typeof grace.enabled !== 'boolean' || !isDuration(grace.graceSeconds)) throw new Error('Invalid stirring grace.');
   if (typeof soothe.enabled !== 'boolean' || !isDuration(soothe.durationSeconds) ||
-      (soothe.sound !== 'white_noise' && soothe.sound !== 'shush' && soothe.sound !== 'lullaby')) {
+      !isSoothingSelection(soothe.sound)) {
     throw new Error('Invalid auto-soothe.');
   }
-  if (typeof gesturesEnabled !== 'boolean') throw new Error('Invalid gestures setting.');
+  if (typeof gesturesEnabled !== 'boolean') {
+    throw new Error('Invalid gestures setting.');
+  }
+  if (typeof breathingEnabled !== 'boolean') throw new Error('Invalid breathing wellness setting.');
   return {
     cribRoi: readRoi(cribRoi), parentAutoPause: pause, stirringGrace: grace, autoSoothe: soothe,
-    gesturesEnabled, customRules: readRules(customRules),
+    gesturesEnabled, breathingEnabled,
+    customRules: readRules(customRules),
   };
 }
 

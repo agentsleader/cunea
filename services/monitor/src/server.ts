@@ -7,7 +7,7 @@ import { extname, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import type { CameraNurseryConfig, GuestSnapshot, SleepLogEntry, SoothingSoundKind, CameraDevice, CameraDiscoveryResult, CameraPairingStatus, CameraProfile, CameraTlsPinStatus, MonitorSnapshot, RunMode } from '@cunea/shared';
+import type { CameraNurseryConfig, GuestSnapshot, SleepLogEntry, SoothingSelection, ParentVoiceClip, SafeSleepCheckResult, CameraDevice, CameraDiscoveryResult, CameraPairingStatus, CameraProfile, CameraTlsPinStatus, MonitorSnapshot, RunMode } from '@cunea/shared';
 import { createAlertDispatcherFromEnv } from './alerts.ts';
 import { LocalVlmDetector, MotionGatedDetector, SimulatedDetector } from './detectors.ts';
 import { MotionGate } from './motion.ts';
@@ -28,7 +28,7 @@ import { playSoothingAudio } from './thingino-controls.ts';
 import type { CameraAudioPatch, CameraImagePatch, CameraTimelapsePatch } from './thingino-controls.ts';
 import { CameraCertPins, probeTlsCertificate, verifyPinnedPeerCertificate } from './tls-pin.ts';
 
-import { NurseryConfigStore } from './crib-config.ts';
+import { isSoothingSelection, NurseryConfigStore } from './crib-config.ts';
 import { SleepLog, summarizeSleep } from './sleep-log.ts';
 import { GuestLinkStore } from './guest-links.ts';
 import type { GuestLinkAccess } from './guest-links.ts';
@@ -39,6 +39,11 @@ import type { NurseryClimateReading } from './nursery-sensors.ts';
 import { GESTURE_CATALOG } from './gestures.ts';
 import type { GestureTriggerEvent } from './gestures.ts';
 import { NurseryMonitor } from './nursery-monitor.ts';
+import { buildPairingPayload, isAllowedLanHost, listLanAddresses, MobilePairingStore } from './mobile-pairing.ts';
+import { runSafeSleepCheck } from './safe-sleep.ts';
+import { AdaptiveSoother, ParentVoiceBank } from './voice-bank.ts';
+import type { AdaptiveSound } from './voice-bank.ts';
+import type { SoundLevel } from './audio-monitor.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixture = resolve(root, 'fixtures/staged-roll.mp4');
@@ -57,9 +62,18 @@ const guestLinks = GuestLinkStore.open(resolve(nurseryDirectory, 'guest-links.js
 });
 const auditLog = AuditLog.open(resolve(nurseryDirectory, 'audit.jsonl'));
 const climate = new ClimateTracker();
+const voiceDirectory = resolve(nurseryDirectory, 'soothe-clips');
+const voiceBank = new ParentVoiceBank(voiceDirectory);
+const adaptiveSoother = new AdaptiveSoother(voiceDirectory);
+let voiceClips = await voiceBank.listClips().catch((): ParentVoiceClip[] => []);
+let soundRecommendation: { cameraId: string; sound: AdaptiveSound } | undefined;
+let recommendationVersion = 0;
+const lastSafeSleep = new Map<string, SafeSleepCheckResult>();
+const vlmBaseUrl = process.env.VLM_BASE_URL ?? 'http://127.0.0.1:11434/v1';
+const vlmOptions = { allowPrivateNetwork: process.env.VLM_ALLOW_PRIVATE === '1' };
 const baseModelDetector = process.env.VLM_MODEL
-  ? new LocalVlmDetector(process.env.VLM_BASE_URL ?? 'http://127.0.0.1:11434/v1', process.env.VLM_MODEL, process.env.VLM_API_KEY,
-    { allowPrivateNetwork: process.env.VLM_ALLOW_PRIVATE === '1' })
+  ? new LocalVlmDetector(vlmBaseUrl, process.env.VLM_MODEL, process.env.VLM_API_KEY,
+    vlmOptions)
   : undefined;
 function modelFor(cribRoi?: CameraNurseryConfig['cribRoi']) {
   return baseModelDetector && process.env.MOTION_GATE !== '0'
@@ -73,6 +87,11 @@ const config = {
   stallMs: integer('STALL_MS', 4_000, sampleMs * 2, 60_000),
 };
 const port = integer('PORT', 4310, 1024, 65535);
+const requestedBind = process.env.BIND_HOST?.trim().toLowerCase() || '0.0.0.0';
+const lanEnabled = process.env.LAN_BIND === '1' && requestedBind !== 'localhost' && !isLoopbackPeer(requestedBind);
+const bindHost = lanEnabled ? requestedBind : '127.0.0.1';
+const wildcardBind = bindHost === '0.0.0.0' || bindHost === '::';
+const mobilePairing = lanEnabled ? MobilePairingStore.open(resolve(nurseryDirectory, 'mobile-devices.json')) : undefined;
 const go2rtcPorts = {
   api: integer('GO2RTC_API_PORT', 1984, 1024, 65535),
   rtsp: integer('GO2RTC_RTSP_PORT', 8554, 1024, 65535),
@@ -91,6 +110,19 @@ let session: MonitorSession | undefined;
 let nursery: NurseryMonitor | undefined;
 let nightlight: { timer: NodeJS.Timeout; stop: () => Promise<void> } | undefined;
 let soothingUntil = 0;
+let soothingRequest = 0;
+let soothingTrial: {
+  cameraId: string;
+  sound: AdaptiveSound;
+  startedAt: number;
+  peakDb: number | undefined;
+  quietSince?: number;
+  lastLevelAt?: number;
+  lastDb?: number;
+  timer: NodeJS.Timeout;
+} | undefined;
+let activeAudio: { level: SoundLevel; at: number } | undefined;
+let activeRtsp: { url: string; lifetime: AbortController } | undefined;
 let autoSootheAfter = 0;
 let talkNegotiations = 0;
 let router: Go2rtc | undefined;
@@ -103,6 +135,10 @@ let startingCamera: { id?: string; controller: AbortController } | undefined;
 const startupId = cameras.startupId() ?? cameras.selectedId;
 let startupCamera: MonitorSnapshot['startupCamera'] = startupId ? { id: startupId } : undefined;
 const clients = new Set<ServerResponse>();
+const pairedRequests = new WeakSet<IncomingMessage>();
+const mobileResponses = new Map<string, Set<ServerResponse>>();
+const mobileTryLimits = new Map<string, number>();
+let mobileTries = 0;
 const guestClients = new Map<ServerResponse, { token: string; link: GuestLinkAccess }>();
 const guestMedia = new Map<string, { controller: AbortController; timer: NodeJS.Timeout }>();
 const liveRequests = new Set<AbortController>();
@@ -111,17 +147,29 @@ const liveVideoUrls = { webrtc: '/api/live/webrtc', mp4: '/api/live/mp4', talk: 
 function snapshot(): MonitorSnapshot {
   const view = session?.snapshot() ?? ready;
   const selectedCameraId = startupCamera?.id ?? cameras.selectedId;
+  const cameraId = activeCameraId ?? selectedCameraId;
+  const details = {
+    voiceClips,
+    ...(cameraId && {
+      breathingEnabled: nurseryConfigs.get(cameraId).breathingEnabled,
+      lastSafeSleep: lastSafeSleep.get(cameraId),
+      recommendedSoothe: soundRecommendation?.cameraId === cameraId ? soundRecommendation?.sound : undefined,
+    }),
+    breathing: nursery?.breathing,
+  };
   const nurseryStatus = {
+    ...details,
     climate: climate.latest(),
     activeGuests: guestLinks.activeGuestCount(),
     gesturesEnabled: nursery?.gesturesEnabled ?? false,
     lastGesture: nursery?.lastGesture ?? null,
     parentPausedUntil: nursery?.parentPausedUntil ?? null,
   };
-  if (view.input !== 'rtsp') return { ...view, selectedCameraId, nursery: nurseryStatus };
+  if (view.input !== 'rtsp') return { ...view, ...details, selectedCameraId, nursery: nurseryStatus };
   const camera = activeCameraId && cameras.profile(activeCameraId);
   return {
     ...view,
+    ...details,
     nursery: nurseryStatus,
     selectedCameraId,
     startupCamera,
@@ -170,6 +218,12 @@ function sendSnapshot(res: ServerResponse, message: string) {
 }
 
 function publish() {
+  const status = session?.snapshot().status;
+  nursery?.setStreamOnline(status === 'online');
+  if (status !== 'online' && (soothingTrial || activeAudio)) {
+    cancelSoothing();
+    activeAudio = undefined;
+  }
   const view = snapshot();
   if ((liveRequests.size || guestMedia.size) && !canStream(view)) stopLiveRequests();
   if (clients.size) {
@@ -184,7 +238,10 @@ function clearPlayback() {
   stopNightlight();
   nursery?.dispose();
   nursery = undefined;
-  soothingUntil = 0;
+  activeRtsp?.lifetime.abort();
+  activeRtsp = undefined;
+  cancelSoothing();
+  activeAudio = undefined;
   autoSootheAfter = 0;
   session?.dispose();
   session = undefined;
@@ -192,6 +249,7 @@ function clearPlayback() {
   tlsRelay = undefined;
   activeCameraId = undefined;
   activeCameraAddress = undefined;
+  refreshSoundRecommendation(cameras.selectedId);
   if (router) routerStopped = router.stop();
   router = undefined;
 }
@@ -208,7 +266,7 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
   const nurseryConfig = id ? nurseryConfigs.get(id) : undefined;
   const detector = isTest ? new SimulatedDetector() : modelFor(nurseryConfig?.cribRoi);
   const monitoring = id && nurseryConfig && input.kind === 'rtsp' ? new NurseryMonitor({
-    config: nurseryConfig, model: baseModelDetector, sampleMs, publish,
+    config: nurseryConfig, model: baseModelDetector, sampleMs, publish, rtspUrl: input.url,
     onGesture: (event, signal) => handleGesture(id, input.url, event, signal),
     onEvent: (event) => {
       recordSleep(id, event.kind === 'rule' ? 'custom_rule' : 'parent_checkin',
@@ -217,6 +275,8 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
     },
   }) : undefined;
   nursery = monitoring;
+  if (input.kind === 'rtsp') activeRtsp = { url: input.url, lifetime: new AbortController() };
+  refreshSoundRecommendation(id ?? cameras.selectedId);
   session = new MonitorSession({
     mode, detector, input, config,
     sampleMs: isTest ? 500 : sampleMs,
@@ -235,12 +295,13 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
       void alerts.dispatchRollEvent(event).catch(() => undefined);
     },
     audioRtspUrl: router?.rtspUrl, audioEnabled,
+    onAudioLevel: trackSoothingAudio,
     onSoundAlert: (event) => {
       if (id) {
         recordSleep(id, 'sound_alert', { timestamp: event.detectedAt, db: event.db, detail: event.classification?.kind });
         const { autoSoothe } = nurseryConfigs.get(id);
         if (autoSoothe.enabled && autoSoothe.durationSeconds > 0 && Date.now() >= autoSootheAfter) {
-          void playCameraSound(id, autoSoothe.sound, autoSoothe.durationSeconds, true).catch(() => undefined);
+          void playCameraSound(id, autoSoothe.sound, autoSoothe.durationSeconds, true, event.db).catch(() => undefined);
         }
       }
       void alerts.dispatchSoundAlert(event).catch(() => undefined);
@@ -450,6 +511,7 @@ const cameraMethods: Readonly<Record<string, readonly string[]>> = {
   '/api/camera/controls/timelapse': ['POST'],
   '/api/camera/controls/motion': ['POST'],
   '/api/camera/controls/sound': ['POST'],
+  '/api/camera/soothe': ['POST'],
   '/api/camera/tls': ['GET'],
   '/api/camera/tls/trust': ['POST'],
   '/api/camera/tls/forget': ['POST'],
@@ -468,15 +530,19 @@ function discoverNearby(includeOnvif: boolean) {
   return work;
 }
 
-async function readCameraBody(req: IncomingMessage): Promise<unknown> {
+async function readCameraBody(req: IncomingMessage, limit = 8 * 1024): Promise<unknown> {
   if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
     throw new ThinginoError(415, 'Expected JSON camera settings.');
+  }
+  if (Number(req.headers['content-length']) > limit) {
+    req.resume();
+    throw new ThinginoError(413, 'The request is too large.');
   }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     size += chunk.length;
-    if (size > 8 * 1024) {
+    if (size > limit) {
       req.resume();
       throw new ThinginoError(413, 'Camera settings are too large.');
     }
@@ -535,38 +601,130 @@ async function trustCameraCertificate(camera: CameraDevice) {
   return tlsStatus(camera.host);
 }
 
-async function sootheCamera(id: string, body: unknown) {
-  const sound = settingValue(body, 'sound');
-  if (sound !== 'white_noise' && sound !== 'shush' && sound !== 'lullaby' && sound !== 'stop') {
-    throw new ThinginoError(400, 'Choose a soothing sound or stop playback.');
-  }
-  await playCameraSound(id, sound);
+function availableSounds(): AdaptiveSound[] {
+  return ['shush', 'white_noise', 'lullaby', ...voiceClips.map(({ id }): AdaptiveSound => `clip:${id}`)];
 }
 
-async function playCameraSound(id: string, sound: SoothingSoundKind, seconds = 8, automatic = false) {
+async function recommendSound(cameraId: string): Promise<AdaptiveSound> {
+  const available = availableSounds();
+  const recommended = await adaptiveSoother.recommendSound(cameraId, available);
+  return available.find((sound) => sound === recommended) ?? 'shush';
+}
+
+function refreshSoundRecommendation(cameraId = activeCameraId ?? cameras.selectedId) {
+  const version = ++recommendationVersion;
+  if (!cameraId) return;
+  void recommendSound(cameraId).then((sound) => {
+    if (version !== recommendationVersion) return;
+    soundRecommendation = { cameraId, sound };
+    publish();
+  }).catch(() => undefined);
+}
+
+function cancelSoothing() {
+  soothingRequest++;
+  soothingUntil = 0;
+  clearTimeout(soothingTrial?.timer);
+  soothingTrial = undefined;
+}
+
+function finishSoothing(trial: NonNullable<typeof soothingTrial>, settled: boolean) {
+  if (soothingTrial !== trial) return;
+  clearTimeout(trial.timer);
+  soothingTrial = undefined;
+  const { cameraId, sound, peakDb, lastDb, lastLevelAt, startedAt, quietSince } = trial;
+  if (peakDb === undefined || lastDb === undefined || lastLevelAt === undefined || Date.now() - lastLevelAt > 1_000) return;
+  void adaptiveSoother.recordOutcome({
+    cameraId, sound, settled, peakDropDb: Math.max(0, peakDb - lastDb),
+    ...(settled && quietSince !== undefined && { settleSeconds: (quietSince - startedAt) / 1_000 }),
+  }).then(() => refreshSoundRecommendation()).catch(() => console.error('Cunea could not save a soothing outcome.'));
+}
+
+function trackSoothingAudio(level: SoundLevel) {
+  const now = Date.now();
+  activeAudio = { level, at: now };
+  const trial = soothingTrial;
+  if (!trial) return;
+  trial.lastLevelAt = now;
+  trial.lastDb = level.db;
+  if (level.loud) {
+    trial.peakDb = Math.max(trial.peakDb ?? -Infinity, level.db);
+    trial.quietSince = undefined;
+  } else if (trial.peakDb !== undefined) {
+    trial.quietSince ??= now;
+    if (adaptiveSoother.shouldFadeOut({ quietSinceMs: trial.quietSince, nowMs: now, fadeThresholdMs: 1_500 })) {
+      finishSoothing(trial, true);
+    }
+  }
+}
+
+async function sootheCamera(id: string | undefined, body: unknown) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some((key) => key !== 'sound' && key !== 'durationSeconds')) {
+    throw new ThinginoError(400, 'Choose a soothing sound or stop playback.');
+  }
+  const { sound, durationSeconds } = body as { sound?: unknown; durationSeconds?: unknown };
+  if (sound !== 'stop' && !isSoothingSelection(sound)) {
+    throw new ThinginoError(400, 'Choose a soothing sound or stop playback.');
+  }
+  if (durationSeconds !== undefined &&
+      (typeof durationSeconds !== 'number' || !Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 60)) {
+    throw new ThinginoError(400, 'Choose a sound duration between 1 and 60 seconds.');
+  }
+  await playCameraSound(id, sound, durationSeconds);
+}
+
+async function playCameraSound(id: string | undefined, selection: SoothingSelection | 'stop', seconds = 8,
+  automatic = false, alertDb?: number) {
   const active = router;
-  if (id !== activeCameraId || !active?.running || (sound !== 'stop' && snapshot().status !== 'online')) {
+  const online = () => session?.snapshot().status === 'online';
+  if (!id || id !== activeCameraId || !active?.running || (selection !== 'stop' && !online())) {
     throw new ThinginoError(409, 'Open the live feed to play a soothing sound.');
   }
-  if (sound === 'stop') {
+  if (selection === 'stop') {
+    cancelSoothing();
     await active.setSoothingAudio();
-    soothingUntil = 0;
     return;
   }
   if (talkNegotiations || await active.isTalkbackActive?.()) {
     if (!automatic) throw new ThinginoError(409, 'Finish talking before playing a soothing sound.');
     return;
   }
-  if (talkNegotiations || active !== router || snapshot().status !== 'online' ||
+  if (talkNegotiations || active !== router || !online() ||
       (automatic && (Date.now() < Math.max(soothingUntil, autoSootheAfter) || nursery?.alertsPaused))) return;
   const duration = Math.max(1, Math.min(60, Math.round(seconds)));
-  // Reserve the speaker before generating PCM so another alert cannot start it concurrently.
+  cancelSoothing();
+  const requestId = soothingRequest;
   soothingUntil = Date.now() + duration * 1_000;
   if (automatic) autoSootheAfter = soothingUntil + 30_000;
-  try { await playSoothingAudio(sound, (audio) => active.setSoothingAudio(audio), duration); }
-  catch (error) {
-    if (active === router) {
-      soothingUntil = 0;
+  try {
+    const sound = selection === 'adaptive' || (automatic && !availableSounds().includes(selection))
+      ? await recommendSound(id) : selection;
+    const current = () => requestId === soothingRequest && active === router && !talkNegotiations && online();
+    const clipId = sound.startsWith('clip:') ? sound.slice(5) : undefined;
+    const pcm = clipId ? await voiceBank.readClipPcm(clipId, { loopToSeconds: duration }).catch(() => {
+      throw new ThinginoError(404, 'This voice clip is unavailable.');
+    }) : undefined;
+    if (!current()) return;
+    const startedAt = Date.now();
+    const peakDb = alertDb ?? (activeAudio?.level.loud && startedAt - activeAudio.at <= 1_000 ? activeAudio.level.db : undefined);
+    const send = (audio: Parameters<Go2rtc['setSoothingAudio']>[0]) => active.setSoothingAudio(audio);
+    if (pcm) {
+      await send({ pcm, format: 'pcm_s16le', sampleRate: 16000, channels: 1 }).catch(() => {
+        throw new ThinginoError(502, 'Thingino could not play the voice clip over the speaker backchannel.');
+      });
+    } else if (sound === 'shush' || sound === 'white_noise' || sound === 'lullaby') {
+      await playSoothingAudio(sound, send, duration);
+    }
+    if (!current()) return;
+    soothingUntil = Date.now() + duration * 1_000;
+    if (automatic) autoSootheAfter = soothingUntil + 30_000;
+    const timer = setTimeout(() => finishSoothing(trial, false), duration * 1_000).unref();
+    const trial: NonNullable<typeof soothingTrial> = { cameraId: id, sound, startedAt, peakDb, timer };
+    soothingTrial = trial;
+  } catch (error) {
+    if (requestId === soothingRequest) {
+      cancelSoothing();
       if (automatic) autoSootheAfter = 0;
     }
     throw error;
@@ -581,7 +739,7 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
   const site = req.headers['sec-fetch-site'];
   if ((origin !== undefined && origin !== 'http://' + req.headers.host) ||
       (site !== undefined && site !== 'same-origin') ||
-      (req.method === 'POST' && req.headers['x-cunea-client'] !== '1')) {
+      (req.method === 'POST' && !localViewer(req))) {
     return respond(res, 403, { error: 'Open camera settings from the local viewer.' });
   }
   const methods = cameraMethods[path];
@@ -611,6 +769,10 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
       return respond(res, 200, { removed: true });
     }
     if (path === '/api/camera/watch') return respond(res, 201, await watchCamera(id, await readCameraBody(req)));
+    if (path === '/api/camera/soothe') {
+      await sootheCamera(id ?? activeCameraId, await readCameraBody(req));
+      return respond(res, 200, { status: 'ok' });
+    }
     const camera = cameras.get(id);
     if (path === '/api/camera/status') {
       return respond(res, 200, camera ? await camera.status() :
@@ -736,7 +898,7 @@ function sameOrigin(req: IncomingMessage) {
 }
 
 function localViewer(req: IncomingMessage) {
-  return sameOrigin(req) && req.headers['x-cunea-client'] === '1';
+  return sameOrigin(req) && (pairedRequests.has(req) || req.headers['x-cunea-client'] === '1');
 }
 
 async function readSnapshotUpload(req: IncomingMessage) {
@@ -880,16 +1042,15 @@ async function proxyLive(req: IncomingMessage, res: ServerResponse, media: keyof
     if (media === 'talk') {
       reservingTalk = true;
       talkNegotiations++;
-      if (soothingUntil > Date.now()) {
-        await active.setSoothingAudio();
-        soothingUntil = 0;
-      }
+      const hadSoothing = soothingUntil > Date.now();
+      cancelSoothing();
+      if (hadSoothing) await active.setSoothingAudio();
     }
     const guestSignal = guest && guestMediaSignal(guest.link);
     const signal = guestSignal ? AbortSignal.any([request.signal, guestSignal]) : request.signal;
     // A guest browser initiates ICE against the relay's loopback candidate.
     // Ignore guest-supplied candidate destinations so signaling cannot make the relay probe the network.
-    if (guest) offer = offer?.replace(/^a=candidate:[^\r\n]*\r?\n?/gm, '');
+    if (guest || pairedRequests.has(req)) offer = offer?.replace(/^a=candidate:[^\r\n]*\r?\n?/gm, '');
     const upstream = await active.request(media, signal, offer, guestSignal);
     const contentType = upstream.headers.get('content-type') ?? '';
     const validType = isSdp ? contentType === 'application/sdp' :
@@ -968,6 +1129,8 @@ const nurseryRoutes: Record<string, readonly string[]> = {
   '/api/nursery/climate': ['GET', 'POST'],
   '/api/nursery/audit': ['GET'],
   '/api/nursery/gestures': ['GET'],
+  '/api/nursery/safe-sleep': ['POST'],
+  '/api/nursery/voice-clips': ['GET', 'POST'],
   '/api/guests': ['GET', 'POST'],
   '/api/guests/revoke': ['POST'],
 };
@@ -978,21 +1141,103 @@ function selectedNurseryCamera(url: URL) {
   return id;
 }
 
+async function safeSleep(req: IncomingMessage, res: ServerResponse, url: URL) {
+  const cameraId = activeCameraId;
+  const source = activeRtsp;
+  const offline = () => new ThinginoError(409, 'Open the live camera before checking the crib.');
+  const isOnline = () => source === activeRtsp && session?.snapshot().status === 'online';
+  if (!cameraId || !source || !isOnline() || (url.searchParams.has('id') && url.searchParams.get('id') !== cameraId)) {
+    throw offline();
+  }
+  const request = new AbortController();
+  const close = () => request.abort();
+  res.once('close', close);
+  const signal = AbortSignal.any([request.signal, source.lifetime.signal]);
+  try {
+    const jpeg = await captureLivePhoto(source.url, signal).catch(() => { throw offline(); });
+    if (!isOnline()) throw offline();
+    const { cribRoi } = nurseryConfigs.get(cameraId);
+    const result = await runSafeSleepCheck({
+      jpeg, baseUrl: process.env.VLM_MODEL ? vlmBaseUrl : '', model: process.env.VLM_MODEL ?? '',
+      apiKey: process.env.VLM_API_KEY, ...vlmOptions, cribRoi, signal,
+    });
+    if (signal.aborted || !isOnline()) throw offline();
+    const previous = lastSafeSleep.get(cameraId);
+    if (!previous || result.checkedAt >= previous.checkedAt) lastSafeSleep.set(cameraId, result);
+    recordAudit({ kind: 'safe_sleep_checked', actor: pairedRequests.has(req) ? 'Paired viewer' : 'Local viewer',
+      cameraId, detail: result.status });
+    publish();
+    return respond(res, 200, result);
+  } finally {
+    res.off('close', close);
+  }
+}
+
+const MAX_VOICE_BYTES = 2 * 1024 * 1024;
+const MAX_VOICE_BASE64 = Math.ceil(MAX_VOICE_BYTES / 3) * 4;
+
+async function saveVoiceClip(req: IncomingMessage) {
+  const body = await readCameraBody(req, MAX_VOICE_BASE64 + 1024);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ThinginoError(400, 'Enter a voice clip.');
+  const { label, audioBase64, mimeType } = body as Record<string, unknown>;
+  if (typeof label !== 'string' || typeof mimeType !== 'string' || !/^audio\/[\w.+-]+(?:;[^\r\n]*)?$/i.test(mimeType) ||
+      mimeType.length > 128 || typeof audioBase64 !== 'string') {
+    throw new ThinginoError(400, 'Enter a label, audio recording, and audio format.');
+  }
+  if (audioBase64.length > MAX_VOICE_BASE64) throw new ThinginoError(413, 'Upload audio up to 2 MiB.');
+  if (!audioBase64.length || audioBase64.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(audioBase64)) {
+    throw new ThinginoError(400, 'Expected a base64 audio recording.');
+  }
+  const audioBuffer = Buffer.from(audioBase64, 'base64');
+  if (audioBuffer.length > MAX_VOICE_BYTES) throw new ThinginoError(413, 'Upload audio up to 2 MiB.');
+  if (audioBuffer.toString('base64').replace(/=+$/, '') !== audioBase64.replace(/=+$/, '')) {
+    throw new ThinginoError(400, 'Expected a base64 audio recording.');
+  }
+  return voiceBank.saveClip({ label, audioBuffer, mimeType });
+}
+
+async function publishVoiceBank() {
+  voiceClips = await voiceBank.listClips();
+  refreshSoundRecommendation();
+  publish();
+}
+
 async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL) {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  const write = req.method === 'POST';
+  const write = req.method === 'POST' || req.method === 'DELETE';
   if (!sameOrigin(req) || (write && !localViewer(req))) {
     return respond(res, 403, { error: 'Open nursery settings from the local viewer.' });
   }
-  const methods = nurseryRoutes[url.pathname];
-  if (!methods || !Object.hasOwn(nurseryRoutes, url.pathname)) return respond(res, 404, { error: 'Nursery endpoint unavailable.' });
+  const clipId = /^\/api\/nursery\/voice-clips\/([a-f0-9-]{8,64})$/.exec(url.pathname)?.[1];
+  const methods = clipId ? ['DELETE'] : Object.hasOwn(nurseryRoutes, url.pathname) ? nurseryRoutes[url.pathname] : undefined;
+  if (!methods) return respond(res, 404, { error: 'Nursery endpoint unavailable.' });
   if (!methods.includes(req.method ?? '')) {
     res.setHeader('Allow', methods.join(', '));
     return respond(res, 405, { error: 'Method unavailable.' });
   }
   try {
+    const actor = pairedRequests.has(req) ? 'Paired viewer' : 'Local viewer';
+    if (clipId) {
+      if (!await voiceBank.deleteClip(clipId)) return respond(res, 404, { error: 'Voice clip not found.' });
+      recordAudit({ kind: 'voice_clip_deleted', actor, detail: clipId, cameraId: activeCameraId });
+      await publishVoiceBank();
+      return respond(res, 200, { deleted: true });
+    }
     switch (url.pathname) {
+      case '/api/nursery/safe-sleep':
+        return await safeSleep(req, res, url);
+      case '/api/nursery/voice-clips': {
+        if (write) {
+          const clip = await saveVoiceClip(req);
+          recordAudit({ kind: 'voice_clip_saved', actor, detail: clip.id, cameraId: activeCameraId });
+          await publishVoiceBank();
+          return respond(res, 201, { clip });
+        }
+        const id = url.searchParams.has('id') ? selectedNurseryCamera(url) : activeCameraId ?? cameras.selectedId;
+        const [stats, recommendedSound] = id ? await Promise.all([adaptiveSoother.getStats(id), recommendSound(id)]) : [{}, undefined];
+        return respond(res, 200, { clips: voiceClips, stats, recommendedSound: recommendedSound ?? null });
+      }
       case '/api/nursery/config': {
         const id = selectedNurseryCamera(url);
         if (!write) return respond(res, 200, nurseryConfigs.get(id));
@@ -1132,13 +1377,105 @@ async function handleGuest(req: IncomingMessage, res: ServerResponse, url: URL) 
   publish();
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse) {
-  const host = req.headers.host;
-  if (host !== '127.0.0.1:' + port && host !== 'localhost:' + port) {
-    return respond(res, 403, { error: 'Open the viewer on localhost.' });
+function advertisedLanHosts() {
+  if (!lanEnabled) return [];
+  if (wildcardBind) return listLanAddresses();
+  return [bindHost].filter((host) => isAllowedLanHost(host + ':' + port, { port, lanHosts: [host] }));
+}
+
+function rememberMobileResponse(deviceId: string, res: ServerResponse) {
+  const responses = mobileResponses.get(deviceId) ?? new Set<ServerResponse>();
+  responses.add(res);
+  mobileResponses.set(deviceId, responses);
+  res.once('close', () => {
+    responses.delete(res);
+    if (!responses.size) mobileResponses.delete(deviceId);
+  });
+}
+
+async function handleMobile(req: IncomingMessage, res: ServerResponse, url: URL, loopback: boolean) {
+  const claim = url.pathname === '/api/mobile/claim' && req.method === 'POST';
+  const start = url.pathname === '/api/mobile/pair/start' && req.method === 'POST';
+  const device = /^\/api\/mobile\/devices\/([a-f0-9-]{36})$/.exec(url.pathname)?.[1];
+  const write = req.method !== 'GET';
+  if (!sameOrigin(req) || (!claim && (!loopback || (write && !localViewer(req))))) {
+    return respond(res, 403, { error: 'Open mobile pairing on the Mac.' });
   }
-  const url = new URL(req.url ?? '/', 'http://' + host);
-  if (url.origin !== 'http://' + host) return respond(res, 403, { error: 'Open the viewer on localhost.' });
+
+  const hosts = advertisedLanHosts();
+  const urls = hosts.map((host) => 'http://' + host + ':' + port);
+  if (url.pathname === '/api/mobile/devices' && !write) {
+    return respond(res, 200, { lanEnabled, urls, devices: mobilePairing?.listDevices() ?? [],
+      pairing: mobilePairing?.pairingStatus() ?? { active: false } });
+  }
+  if (!mobilePairing) return respond(res, 403, { error: 'Enable LAN binding on the Mac to pair a phone.' });
+
+  if (start) {
+    if (!hosts.length) return respond(res, 409, { error: 'Connect the Mac to your home Wi-Fi first.' });
+    const pairing = mobilePairing.startPairing();
+    mobileTries = 0;
+    mobileTryLimits.clear();
+    const qrPayloads = hosts.map((host) => buildPairingPayload({ host, port, ...pairing }));
+    return respond(res, 200, { ...pairing, urls, qrPayloads });
+  }
+  if (claim) {
+    if (!mobilePairing.pairingStatus().active) return respond(res, 403, { error: 'The pairing code is invalid or expired.' });
+    const address = req.socket.remoteAddress ?? '';
+    const attempts = mobileTryLimits.get(address) ?? 0;
+    if (mobileTries >= 30 || attempts >= 8) return respond(res, 429, { error: 'Start a new pairing code on the Mac.' });
+    mobileTries++;
+    mobileTryLimits.set(address, attempts + 1);
+    try {
+      const body = await readCameraBody(req);
+      if (!body || typeof body !== 'object') throw new ThinginoError(400, 'Enter a pairing code and device name.');
+      const { code, secret, deviceName } = body as Record<string, unknown>;
+      if (typeof code !== 'string' || !/^\d{6}$/.test(code) || typeof deviceName !== 'string' ||
+          (secret !== undefined && (typeof secret !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(secret)))) {
+        throw new ThinginoError(400, 'Enter a pairing code and device name.');
+      }
+      return respond(res, 200, mobilePairing.claimPairing({ code, secret, deviceName }));
+    } catch (error) {
+      if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+      return respond(res, 403, { error: 'The pairing code or device details could not be accepted.' });
+    }
+  }
+  if (device && req.method === 'DELETE') {
+    if (!mobilePairing.revokeDevice(device)) return respond(res, 404, { error: 'Device not found.' });
+    for (const client of mobileResponses.get(device) ?? []) client.destroy();
+    return respond(res, 200, { revoked: true });
+  }
+  return respond(res, 404, { error: 'Mobile pairing endpoint unavailable.' });
+}
+
+function isLoopbackPeer(address: string | undefined) {
+  return address === '::1' || /^(::ffff:)?127\./i.test(address ?? '');
+}
+
+async function handle(req: IncomingMessage, res: ServerResponse) {
+  const host = req.headers.host?.toLowerCase();
+  const loopbackHost = host === '127.0.0.1:' + port || host === 'localhost:' + port;
+  const loopback = loopbackHost && isLoopbackPeer(req.socket.remoteAddress);
+  if (!host || (!loopback && (!lanEnabled || !isAllowedLanHost(host, { port, lanHosts: advertisedLanHosts() })))) {
+    return respond(res, 403, { error: 'Open the viewer on localhost or use a paired phone.' });
+  }
+  const origin = 'http://' + host;
+  const url = URL.parse(req.url ?? '/', origin);
+  if (!url || url.origin !== origin || !req.url?.startsWith('/') || req.url.startsWith('//')) {
+    return respond(res, 403, { error: 'Invalid monitor request address.' });
+  }
+  const claiming = url.pathname === '/api/mobile/claim' && req.method === 'POST';
+  // Protect every route at the entry point, including guest media and static requests.
+  if (!loopback && !claiming) {
+    const authorization = req.headers.authorization;
+    const device = /^Bearer [A-Za-z0-9_-]{43}$/i.test(authorization ?? '') ? mobilePairing?.verifyBearer(authorization) : null;
+    if (!device) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return respond(res, 401, { error: 'Pair this phone with the monitor.' });
+    }
+    pairedRequests.add(req);
+    rememberMobileResponse(device.id, res);
+  }
+  if (url.pathname.startsWith('/api/mobile/')) return handleMobile(req, res, url, loopback);
   if (url.pathname.startsWith('/guest/') || url.pathname.startsWith('/api/guest/')) return handleGuest(req, res, url);
   if (url.pathname.startsWith('/api/nursery/') || url.pathname === '/api/guests' || url.pathname.startsWith('/api/guests/')) {
     return handleNursery(req, res, url);
@@ -1156,6 +1493,11 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     try {
       audioEnabled = enabledSetting(await readCameraBody(req));
       session?.setAudioEnabled(audioEnabled);
+      if (!audioEnabled) {
+        clearTimeout(soothingTrial?.timer);
+        soothingTrial = undefined;
+        activeAudio = undefined;
+      }
       publish();
       return respond(res, 200, snapshot());
     } catch (error) {
@@ -1169,7 +1511,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     }
     if (url.pathname === '/api/pause') {
       session?.pause();
-      soothingUntil = 0;
+      cancelSoothing();
       void router?.setSoothingAudio().catch(() => undefined);
       return respond(res, 200, snapshot());
     }
@@ -1194,6 +1536,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return respond(res, 405, { error: 'Method unavailable.' });
   switch (url.pathname) {
+    case '/api/snapshot':
+      if (!sameOrigin(req)) return respond(res, 403, { error: 'Open the monitor viewer.' });
+      return respond(res, 200, snapshot());
     case '/api/alerts/history':
       return respond(res, 200, alerts.history());
     case '/api/stream':
@@ -1236,12 +1581,14 @@ function integer(name: string, fallback: number, min: number, max: number) {
 }
 
 const heartbeat = setInterval(publish, 1_000);
-const server = createServer((req, res) => {
+function serve(req: IncomingMessage, res: ServerResponse) {
   void handle(req, res).catch(() => {
     if (res.headersSent) res.destroy();
     else respond(res, 500, { error: 'The monitor could not serve this request.' });
   });
-});
+}
+const bindAddresses = lanEnabled && !wildcardBind ? [bindHost, '127.0.0.1'] : [bindHost];
+const listeners = bindAddresses.map((host) => ({ host, server: createServer(serve) }));
 const shutdown = new AbortController();
 function close() {
   shutdown.abort();
@@ -1249,19 +1596,17 @@ function close() {
   stopPlayback();
   for (const client of clients) client.end();
   for (const client of guestClients.keys()) client.end();
-  server.close();
-  server.closeAllConnections();
+  for (const { server } of listeners) {
+    server.close();
+    server.closeAllConnections();
+  }
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, close);
 }
-server.once('error', () => {
-  console.error('The Cunea monitor could not listen on 127.0.0.1:' + port);
-  process.exitCode = 1;
-  close();
-});
-server.listen(port, '127.0.0.1', () => {
+function listening() {
   console.log('Cunea monitor is available at http://127.0.0.1:' + port);
+  refreshSoundRecommendation();
   if (startupId) {
     void watchCamera(startupId, {}).catch((error: unknown) => {
       if (startupCamera?.id !== startupId) return;
@@ -1273,4 +1618,15 @@ server.listen(port, '127.0.0.1', () => {
       publish();
     });
   }
-});
+}
+let pendingListeners = listeners.length;
+for (const { host, server } of listeners) {
+  server.once('error', () => {
+    console.error('The Cunea monitor could not listen on the configured address at port ' + port);
+    process.exitCode = 1;
+    close();
+  });
+  server.listen(port, host, () => {
+    if (--pendingListeners === 0 && !shutdown.signal.aborted) listening();
+  });
+}

@@ -14,6 +14,7 @@
   "scripts": {
     "start": "node services/monitor/src/server.ts",
     "eval": "node services/monitor/src/eval-cli.ts",
+    "breathing": "node services/monitor/src/breathing-cli.ts",
     "reflux": "node services/monitor/src/reflux-cli.ts",
     "typecheck": "tsc -p packages/shared --noEmit && tsc -p services/monitor --noEmit",
     "fixtures": "node -e \"require('node:fs').mkdirSync('fixtures', { recursive: true })\" && ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=gray:s=768x512:r=10 -t 12 -c:v libx264 -pix_fmt yuv420p -an fixtures/staged-roll.mp4 && ffmpeg -hide_banner -loglevel error -y -i fixtures/staged-roll.mp4 -frames:v 1 -threads 1 -update 1 fixtures/poster.jpg",

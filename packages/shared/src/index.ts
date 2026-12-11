@@ -1,6 +1,11 @@
 import type { GestureEventSummary, NurseryClimate } from './camera.ts';
 
+import type { NurseryV2Status } from './nursery.ts';
+
 export type * from './camera.ts';
+export type * from './nursery.ts';
+export * from './mobile-session.ts';
+export { resolveServerUrl, validateMonitorServerUrl } from './server-config.ts';
 export { DEFAULT_CAMERA_STREAM } from './camera.ts';
 
 export const POSITIONS = ['Back', 'Side', 'Tummy', 'Can’t tell'] as const;
@@ -42,7 +47,15 @@ export interface Evaluation {
   detections: { eventId: string; onsetMs: number; serviceLatencyMs: number }[];
 }
 
-export interface MonitorSnapshot {
+export interface NurserySnapshot extends NurseryV2Status {
+  climate?: NurseryClimate | null;
+  activeGuests: number;
+  gesturesEnabled: boolean;
+  lastGesture?: GestureEventSummary | null;
+  parentPausedUntil?: string | null;
+}
+
+export interface MonitorSnapshot extends NurseryV2Status {
   runId: string | null;
   mode: RunMode;
   source: ResultSource | 'preview';
@@ -67,13 +80,7 @@ export interface MonitorSnapshot {
   rollWindows: RollWindow[] | null;
   detectorError: string | null;
   alertsDismissedAt?: string;
-  nursery?: {
-    climate?: NurseryClimate | null;
-    activeGuests: number;
-    gesturesEnabled: boolean;
-    lastGesture?: GestureEventSummary | null;
-    parentPausedUntil?: string | null;
-  };
+  nursery?: NurserySnapshot;
 }
 
 export interface GuestSnapshot {

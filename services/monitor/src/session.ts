@@ -8,7 +8,7 @@ import { advance, initialState } from './monitor-state.ts';
 import type { MonitorConfig } from './monitor-state.ts';
 import type { Detector, VideoFrame } from './detectors.ts';
 import { AudioMonitor, SOUND_ALERT_MESSAGE } from './audio-monitor.ts';
-import type { SoundAlert } from './audio-monitor.ts';
+import type { SoundAlert, SoundLevel } from './audio-monitor.ts';
 
 export const quietAudio = { level: 0, db: -60, loud: false };
 
@@ -30,6 +30,7 @@ interface SessionOptions {
   audioRtspUrl?: string;
   audioEnabled?: boolean;
   onSoundAlert?: (event: SoundAlert) => void;
+  onAudioLevel?: (level: SoundLevel) => void;
 }
 
 interface Sample {
@@ -186,7 +187,10 @@ export class MonitorSession {
     }
     if (this.audio) this.audio.resume();
     else this.audio = new AudioMonitor({
-      rtspUrl, onLevel: this.publish, classifyAlerts: Boolean(this.options.onLiveFrame),
+      rtspUrl, onLevel: (level) => {
+        this.options.onAudioLevel?.(level);
+        this.publish();
+      }, classifyAlerts: Boolean(this.options.onLiveFrame),
       onSoundAlert: (event) => {
         if (this.options.alertsPaused?.()) return;
         this.recordEvent({

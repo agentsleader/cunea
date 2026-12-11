@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import type { CameraNurseryConfig, GestureEventSummary, RollEvent } from '@cunea/shared';
+import type { BreathingReading, CameraNurseryConfig, GestureEventSummary, RollEvent } from '@cunea/shared';
 import { AppleVisionHandDetector, GestureEngine } from './gestures.ts';
 import type { GestureTriggerEvent } from './gestures.ts';
 import type { LocalVlmDetector, VideoFrame } from './detectors.ts';
+import { BreathingMonitor } from './breathing.ts';
 
 interface NurseryMonitorOptions {
   config: CameraNurseryConfig;
   sampleMs: number;
   model?: LocalVlmDetector;
+  rtspUrl?: string;
   onGesture: (event: GestureTriggerEvent, signal: AbortSignal) => Promise<string>;
   onEvent: (event: RollEvent) => void;
   publish: () => void;
@@ -23,6 +25,9 @@ export class NurseryMonitor {
     busy: boolean;
     retryAfter: number;
   };
+  private streamOnline = false;
+  private breathingMonitor?: BreathingMonitor;
+  breathing?: BreathingReading;
   private extrasPending = false;
   private nextExtrasAt = 0;
   private readonly rulesFiredAt = new Map<string, number>();
@@ -43,17 +48,55 @@ export class NurseryMonitor {
 
   setConfig(config: CameraNurseryConfig) {
     const roiChanged = JSON.stringify(this.config.cribRoi) !== JSON.stringify(config.cribRoi);
+    const breathingChanged = this.config.breathingEnabled !== config.breathingEnabled;
+    const gesturesChanged = this.config.gesturesEnabled !== config.gesturesEnabled;
     this.settings.abort();
     this.settings = new AbortController();
-    if (!config.gesturesEnabled || roiChanged) this.closeVision();
+    if (roiChanged || !config.gesturesEnabled) this.closeVision();
+    if (this.vision && gesturesChanged) this.vision.engine = this.gestureEngine(config);
     if (!config.parentAutoPause.enabled && !this.manualPause) this.pausedUntil = 0;
     this.config = config;
+    if (breathingChanged || roiChanged) {
+      this.stopBreathing();
+      this.syncBreathing();
+    }
     this.nextExtrasAt = 0;
     return roiChanged;
   }
 
+  setStreamOnline(online: boolean) {
+    if (this.streamOnline === online) return;
+    this.streamOnline = online;
+    if (online) this.syncBreathing();
+    else {
+      this.closeVision();
+      this.stopBreathing();
+    }
+  }
+
+  private stopBreathing() {
+    this.breathingMonitor?.dispose();
+    this.breathingMonitor = undefined;
+    this.breathing = undefined;
+  }
+
+  private syncBreathing() {
+    if (!this.streamOnline || !this.config.breathingEnabled || this.breathingMonitor) return;
+    const url = this.options.rtspUrl ? URL.parse(this.options.rtspUrl) : null;
+    if (url?.protocol !== 'rtsp:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+        !Number(url.port) || url.username || url.password) return;
+    this.breathingMonitor = new BreathingMonitor({
+      rtspUrl: url.href, enabled: true, cribRoi: this.config.cribRoi,
+      onReading: (reading) => {
+        this.breathing = reading;
+        this.options.publish();
+      },
+    });
+  }
+
   dispose() {
     this.settings.abort();
+    this.stopBreathing();
     this.closeVision();
   }
 
@@ -113,13 +156,17 @@ export class NurseryMonitor {
     this.vision = undefined;
   }
 
+  private gestureEngine(config: CameraNurseryConfig) {
+    return new GestureEngine({ cribRoi: config.cribRoi ?? undefined, maxGapMs: this.options.sampleMs * 2.5 });
+  }
+
   private async detectGesture(frame: VideoFrame, playback: AbortSignal) {
     if (process.platform !== 'darwin') return;
     if (this.vision?.playback !== playback) {
       this.closeVision();
       this.vision = {
         detector: new AppleVisionHandDetector(),
-        engine: new GestureEngine({ cribRoi: this.config.cribRoi ?? undefined, maxGapMs: this.options.sampleMs * 2.5 }),
+        engine: this.gestureEngine(this.config),
         playback, busy: false, retryAfter: 0,
       };
     }
@@ -132,7 +179,7 @@ export class NurseryMonitor {
       const hands = await vision.detector.detect(frame.jpeg);
       if (!vision.detector.available) vision.retryAfter = Date.now() + 30_000;
       if (signal.aborted) return;
-      const event = vision.engine.update(hands, frame.frameMs, now);
+      const event = this.config.gesturesEnabled && vision.engine.update(hands, frame.frameMs, now);
       if (!event) return;
       const label = await this.options.onGesture(event, signal).catch(() => 'Gesture seen. The action couldn’t finish.');
       if (signal.aborted) return;

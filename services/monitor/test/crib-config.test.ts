@@ -26,6 +26,7 @@ test('nursery config defaults, deep patches and per-camera values persist privat
     stirringGrace: { enabled: true, graceSeconds: 90 },
     autoSoothe: { enabled: false, sound: 'shush', durationSeconds: 60 },
     gesturesEnabled: false,
+    breathingEnabled: false,
     customRules: [],
   });
 
@@ -42,6 +43,7 @@ test('nursery config defaults, deep patches and per-camera values persist privat
     stirringGrace: { enabled: true, graceSeconds: 120 },
     autoSoothe: { enabled: true, sound: 'lullaby', durationSeconds: 60 },
     gesturesEnabled: true,
+    breathingEnabled: false,
     customRules: [watchRule],
   };
   assert.deepEqual(store.get('crib'), expected);

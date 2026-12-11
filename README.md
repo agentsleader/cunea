@@ -12,10 +12,13 @@ Cunea pulls a single RTSP/RTSPS feed from your LAN camera, fans it out over sub-
 - **Ultra-low-latency streaming & talkback** — `go2rtc` H.264 passthrough + clean 48 kHz Opus audio, two-way talkback, and full-resolution local snapshots.
 - **Motion-gated Vision AI** — Stage-1 pixel motion gate prevents idle GPU/CPU burn; Stage-2 OpenAI-compatible VLM (`Ollama`, `vLLM`, `LM Studio`, etc.) runs locally or on an opt-in private LAN/Tailscale devbox (`VLM_ALLOW_PRIVATE=1`).
 - **Smart Nursery & Room Signals**
-  - Draggable crib region-of-interest (ROI) masking, parent-in-room alert auto-pause, stirring grace period, auto-soothe audio, and custom plain-English watch rules.
+  - Draggable crib region-of-interest (ROI) masking, parent-in-room alert auto-pause, stirring grace period, 1-tap VLM **Safe-Sleep Pre-Flight Check**, and custom plain-English watch rules.
+  - **Contact-free breathing wellness monitor** — pure-TypeScript sub-pixel DFT respiratory rhythm estimator (`18–72 breaths/min`, `0.30–1.20 Hz`) strictly inside the Crib ROI, rejecting gross motion and frozen video (`wellnessOnly: true`).
+  - **Parent voice "Shhh" bank & adaptive auto-soother** — stores local 16 kHz mono PCM voice clips (`~/.cunea/soothe-clips/`, `0600`), streams looped audio over Thingino talkback, learns which sound settles each camera fastest, and fades out early once baby is quiet.
   - Continuous audio monitor with cry detection and nursery sound classification (`quiet`, `white_noise`, `baby_cry`, `cough_or_gag`, `outside_rumble`, `brief_bang`).
   - Native **Apple Vision Neural Engine** hand-pose gesture engine on macOS (`services/monitor/src/gestures-vision.swift`) with hold-to-confirm silent parent gestures and baby-hand size/ROI guards.
-  - Private 14-day sleep/event timeline with wake-up sound correlation, plus room climate tracking and an offline reflux analysis CLI.
+  - Private 14-day sleep/event timeline with wake-up sound correlation, plus room climate tracking and offline reflux & breathing CLIs.
+- **Opt-in Home Wi-Fi Mobile Pairing** — set `LAN_BIND=1` to pair mobile clients directly on your local Wi-Fi using single-use 5-minute 6-digit codes + SHA-256 revocable bearer tokens (zero cloud, zero VPN required; revoking a device immediately closes active streams).
 - **Camera Discovery & Thingino Controls** — pure-Node mDNS discovery (`_thingino._tcp`, `_rtsp._tcp`, `_rtsps._tcp`, `_https._tcp`), opt-in ONVIF WS-Discovery, one-time API-key pairing, an optional [physical button pairing add-on](camera/cunea-pairing/README.md) for Thingino firmware, and hardware controls (nightlight, stealth LED, privacy shutter, zoom, mic DSP, microSD recording, timelapse).
 - **Scoped Guest Links & Verifiable Audit Log** — time-boxed read-only guest links with SHA-256 hashed tokens, SDP candidate stripping, server-side WebRTC stream cut-off on revoke, and a hash-chained tamper-evident JSONL audit log.
 
@@ -57,7 +60,8 @@ npm start
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PORT` | `4310` | Loopback HTTP listen port (`127.0.0.1` only) |
+| `PORT` | `4310` | HTTP listen port (`127.0.0.1` by default) |
+| `LAN_BIND` | `0` | Set to `1` to enable opt-in Home Wi-Fi LAN listener with bearer-token mobile pairing |
 | `GO2RTC_BIN` | — | Path to the `go2rtc` binary |
 | `VLM_MODEL` | *(off)* | Enables Stage-2 VLM detection (e.g. `qwen3-vl:8b`) |
 | `VLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible VLM endpoint |
@@ -70,9 +74,10 @@ npm start
 
 Write endpoints require the local browser-guard header `X-Cunea-Client: 1`.
 
-- **Live events & media:** `GET /api/stream` (SSE), `POST /api/live/webrtc`, `POST /api/live/talk`
+- **Live events & media:** `GET /api/stream` (SSE), `GET /api/snapshot`, `POST /api/live/webrtc`, `POST /api/live/talk`
+- **Mobile LAN pairing:** `GET /api/mobile/devices`, `POST /api/mobile/pair/start`, `POST /api/mobile/claim`, `DELETE /api/mobile/devices/:id`
 - **Cameras & discovery:** `GET /api/camera/discover[?onvif=1]`, `POST /api/camera/pair`, `POST /api/camera/watch`, `GET/POST /api/camera/controls`
-- **Nursery engine:** `GET/POST /api/nursery/config`, `GET /api/nursery/gestures`, `GET /api/nursery/sleep`, `GET /api/nursery/audit`
+- **Nursery engine:** `GET/POST /api/nursery/config`, `POST /api/nursery/safe-sleep`, `GET/POST/DELETE /api/nursery/voice-clips`, `GET /api/nursery/gestures`, `GET /api/nursery/sleep`, `GET /api/nursery/audit`
 - **Snapshots:** `GET /api/snapshots`, `POST /api/snapshots`, `DELETE /api/snapshots/:id`
 - **Guest links:** `GET/POST /api/guests`, `POST /api/guests/revoke`, `GET /guest/:token` (returns authorized SSE + WebRTC endpoints as JSON)
 
@@ -94,6 +99,7 @@ docs/findings/           Hardware & local VLM benchmark notes
 ```sh
 npm run typecheck
 npm test
+npm run breathing -- --simulated --bpm 36
 npm run reflux -- --clip fixtures/staged-roll.mp4 --simulated
 ```
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -336,6 +337,8 @@ export function createAlertDispatcherFromEnv(
   }
   const webhookUrl = env.ALERT_WEBHOOK_URL?.trim();
   if (webhookUrl) channels.push(new WebhookChannel(webhookUrl, env.ALERT_WEBHOOK_TOKEN?.trim()));
+
+  if (env.ALERT_CONSOLE_ENABLED?.trim().toLowerCase() === 'true') channels.push(new ConsoleLogChannel());
 
   return new AlertDispatcher(channels, {
     allowSimulated: env.ALERT_ALLOW_SIMULATED?.trim().toLowerCase() === 'true',
