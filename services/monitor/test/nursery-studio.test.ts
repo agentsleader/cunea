@@ -375,7 +375,7 @@ test('live model results trigger custom watch rules and record caregiver auto-pa
   t.after(() => { model.closeAllConnections(); model.close(); });
   const vlmPort = (model.address() as AddressInfo).port;
   const monitor = await openMonitor(t, {
-    env: { VLM_MODEL: 'test-vision', VLM_BASE_URL: 'http://127.0.0.1:' + vlmPort + '/v1', MOTION_GATE: '0' },
+    env: { VLM_MODEL: 'test-vision', VLM_PROVIDER: 'openai-compatible', VLM_BASE_URL: 'http://127.0.0.1:' + vlmPort + '/v1', MOTION_GATE: '0' },
   });
   const cameraId = await monitor.addCamera();
   const configPath = '/api/nursery/config?id=' + cameraId;

@@ -302,7 +302,7 @@ test('safe-sleep checks a fresh frame, writes an audit entry, and reports offlin
       : { status: 'clear', findings: [], summary: 'No hazards visible' };
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }));
   });
-  const app = await monitor(t, { VLM_BASE_URL: vlm + '/v1', VLM_MODEL: 'fixture-model', BIND_HOST: '0.0.0.0' });
+  const app = await monitor(t, { VLM_BASE_URL: vlm + '/v1', VLM_PROVIDER: 'openai-compatible', VLM_MODEL: 'fixture-model', BIND_HOST: '0.0.0.0' });
   assert.equal((await (await app.call('/api/mobile/devices')).json()).lanEnabled, false);
   assert.equal((await app.call('/api/snapshot', { headers: { 'X-Fixture-Host': lanIp + ':' + app.port } })).status, 403);
   const path = '/api/nursery/safe-sleep';

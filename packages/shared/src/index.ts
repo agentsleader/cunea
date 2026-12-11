@@ -1,9 +1,11 @@
 import type { GestureEventSummary, NurseryClimate } from './camera.ts';
 
+import type { EventClipRecord, SleepCoachReport, SpatialNodeSummary, SpatialPackState } from './ecosystem.ts';
 import type { NurseryV2Status } from './nursery.ts';
 
 export type * from './camera.ts';
 export type * from './nursery.ts';
+export type * from './ecosystem.ts';
 export * from './mobile-session.ts';
 export { resolveServerUrl, validateMonitorServerUrl } from './server-config.ts';
 export { DEFAULT_CAMERA_STREAM } from './camera.ts';
@@ -48,6 +50,10 @@ export interface Evaluation {
 }
 
 export interface NurserySnapshot extends NurseryV2Status {
+  clips?: EventClipRecord[];
+  sleepCoach?: SleepCoachReport;
+  nodes?: SpatialNodeSummary[];
+  packs?: SpatialPackState[];
   climate?: NurseryClimate | null;
   activeGuests: number;
   gesturesEnabled: boolean;
@@ -56,6 +62,10 @@ export interface NurserySnapshot extends NurseryV2Status {
 }
 
 export interface MonitorSnapshot extends NurseryV2Status {
+  clips?: EventClipRecord[];
+  sleepCoach?: SleepCoachReport;
+  nodes?: SpatialNodeSummary[];
+  packs?: SpatialPackState[];
   runId: string | null;
   mode: RunMode;
   source: ResultSource | 'preview';

@@ -157,19 +157,36 @@ export interface SafeSleepCheckOptions {
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   timeoutMs?: number;
+  requestVision?: (prompt: string, signal: AbortSignal) => Promise<unknown>;
 }
 
 export async function runSafeSleepCheck({
-  jpeg, baseUrl, model, apiKey, allowPrivateNetwork, cribRoi, fetchImpl, signal, timeoutMs = 45_000,
+  jpeg, baseUrl, model, apiKey, allowPrivateNetwork, cribRoi, fetchImpl, signal, timeoutMs = 45_000, requestVision,
 }: SafeSleepCheckOptions): Promise<SafeSleepCheckResult> {
   const checkedAt = new Date().toISOString();
   const fallback = () => parseSafeSleepResponse('', checkedAt, model);
+  const parse = (content: unknown) => {
+    if (typeof content !== 'string' || (apiKey && content.includes(apiKey))) return fallback();
+    const result = parseSafeSleepResponse(content, checkedAt, model);
+    return apiKey && [result.summary, ...result.findings.map(({ label }) => label)].some((text) => text.includes(apiKey))
+      ? fallback() : result;
+  };
   try {
+    if (!jpeg.length || signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+      return fallback();
+    }
+    const prompt = SAFE_SLEEP_PROMPT + cribGuidance(cribRoi);
+    if (requestVision) {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const content = await requestVision(prompt, requestSignal);
+      requestSignal.throwIfAborted();
+      return parse(content);
+    }
     const endpoint = new URL(baseUrl);
     const loopback = isLoopback(endpoint.hostname);
     if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password ||
-        (!loopback && !(allowPrivateNetwork === true && isPrivateDevboxHost(endpoint.hostname))) ||
-        !jpeg.length || signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+        (!loopback && !(allowPrivateNetwork === true && isPrivateDevboxHost(endpoint.hostname)))) {
       return fallback();
     }
     endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + '/chat/completions';
@@ -178,7 +195,7 @@ export async function runSafeSleepCheck({
     const body = JSON.stringify({
       model, stream: false, temperature: 0,
       messages: [{ role: 'user', content: [
-        { type: 'text', text: SAFE_SLEEP_PROMPT + cribGuidance(cribRoi) },
+        { type: 'text', text: prompt },
         { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + jpeg.toString('base64') } },
       ] }],
     });
@@ -199,14 +216,7 @@ export async function runSafeSleepCheck({
       requestSignal.throwIfAborted();
       const choices = envelope?.choices;
       const message = Array.isArray(choices) ? object(object(choices[0])?.message) : undefined;
-      const content = message?.content;
-      if (typeof content !== 'string' || (apiKey && content.includes(apiKey))) return fallback();
-      const result = parseSafeSleepResponse(content, checkedAt, model);
-      // Ignore a response that echoes credentials, even in otherwise valid JSON.
-      if (apiKey && [result.summary, ...result.findings.map(({ label }) => label)].some((text) => text.includes(apiKey))) {
-        return fallback();
-      }
-      return result;
+      return parse(message?.content);
     } finally {
       clearTimeout(timer);
       listener?.[Symbol.dispose]();

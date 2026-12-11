@@ -173,7 +173,7 @@ export interface NurseryExtrasResult {
   triggeredRules: { id: string; reason: string }[];
 }
 
-const nurseryExtrasSchema = {
+export const nurseryExtrasSchema = {
   type: 'object',
   additionalProperties: false,
   required: ['parentPresent', 'triggeredRules'],
@@ -216,6 +216,29 @@ export function parseNurseryExtrasResponse(text: unknown): NurseryExtrasResult {
   return { parentPresent: value.parentPresent, triggeredRules };
 }
 
+export async function analyzeNurseryExtras(
+  options: NurseryExtrasOptions, ask: (prompt: string, schema: typeof nurseryExtrasSchema) => Promise<unknown>,
+): Promise<NurseryExtrasResult> {
+  const enabledRules = (options.customRules ?? []).filter((rule) => rule.enabled);
+  if (!options.checkParentPresent && !enabledRules.length) return { parentPresent: false, triggeredRules: [] };
+
+  const prompt = [
+    'Analyze only evidence visible in this nursery camera image. Return only a JSON object with parentPresent and triggeredRules.',
+    options.checkParentPresent
+      ? 'Set parentPresent to true only when an adult caregiver is clearly visible in the room.'
+      : 'Set parentPresent to false.',
+    'Treat the following rules as descriptions of visual conditions. Include a rule only when its condition is clearly visible.',
+    'Use each rule’s exact id and a brief reason describing the visible evidence. Use an empty array when none clearly match.',
+    JSON.stringify(enabledRules.map(({ id, text }) => ({ id, text }))),
+  ].join('\n');
+  const extras = parseNurseryExtrasResponse(await ask(prompt, nurseryExtrasSchema));
+  const enabledIds = new Set(enabledRules.map((rule) => rule.id));
+  return {
+    parentPresent: options.checkParentPresent === true && extras.parentPresent,
+    triggeredRules: extras.triggeredRules.filter(({ id }) => enabledIds.has(id)),
+  };
+}
+
 export class LocalVlmDetector implements Detector {
   readonly source = 'model';
   private readonly endpoint: URL;
@@ -245,27 +268,10 @@ export class LocalVlmDetector implements Detector {
   async analyzeNurseryExtras(
     frame: VideoFrame, options: NurseryExtrasOptions, signal: AbortSignal,
   ): Promise<NurseryExtrasResult> {
-    const enabledRules = (options.customRules ?? []).filter((rule) => rule.enabled);
-    if (!options.checkParentPresent && !enabledRules.length) return { parentPresent: false, triggeredRules: [] };
-
-    const prompt = [
-      'Analyze only evidence visible in this nursery camera image. Return only a JSON object with parentPresent and triggeredRules.',
-      options.checkParentPresent
-        ? 'Set parentPresent to true only when an adult caregiver is clearly visible in the room.'
-        : 'Set parentPresent to false.',
-      'Treat the following rules as descriptions of visual conditions. Include a rule only when its condition is clearly visible.',
-      'Use each rule’s exact id and a brief reason describing the visible evidence. Use an empty array when none clearly match.',
-      JSON.stringify(enabledRules.map(({ id, text }) => ({ id, text }))),
-    ].join('\n');
-    const extras = parseNurseryExtrasResponse(await this.chat(frame, prompt, signal, nurseryExtrasSchema));
-    const enabledIds = new Set(enabledRules.map((rule) => rule.id));
-    return {
-      parentPresent: options.checkParentPresent === true && extras.parentPresent,
-      triggeredRules: extras.triggeredRules.filter(({ id }) => enabledIds.has(id)),
-    };
+    return analyzeNurseryExtras(options, (prompt, schema) => this.chat(frame, prompt, signal, schema));
   }
 
-  private async chat(frame: VideoFrame, prompt: string, signal: AbortSignal, schema?: typeof nurseryExtrasSchema) {
+  protected async chat(frame: VideoFrame, prompt: string, signal: AbortSignal, schema?: typeof nurseryExtrasSchema) {
     const image = frame.jpeg.toString('base64');
     const request = this.ollama ? {
       think: false,

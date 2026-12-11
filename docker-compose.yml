@@ -1,0 +1,27 @@
+services:
+  monitor:
+    build: .
+    init: true
+    restart: unless-stopped
+    volumes:
+      - monitor-data:/data
+    # The loopback port mapping works with Docker Desktop on macOS and Windows.
+    # The relay binds to the container address so the monitor can keep its loopback listener.
+    # On Linux, replace both ports and command with network_mode: host for mDNS camera discovery.
+    ports:
+      - "127.0.0.1:4310:4310"
+    command:
+      - sh
+      - -ec
+      - |
+        socat "TCP4-LISTEN:4310,bind=$$(hostname -i),reuseaddr,fork" TCP4:127.0.0.1:4310 &
+        exec node services/monitor/src/server.ts
+    # environment:
+    #   LAN_BIND: "1" # Optional with Linux host networking for paired LAN clients.
+    #   VLM_MODEL: "your-local-model"
+    #   VLM_BASE_URL: "http://127.0.0.1:11434/v1" # Host loopback with Linux host networking.
+    #   VLM_ALLOW_PRIVATE: "1"
+    #   MQTT_BROKER_URL: "mqtt://127.0.0.1:1883"
+
+volumes:
+  monitor-data:

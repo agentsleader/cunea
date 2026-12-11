@@ -334,7 +334,7 @@ test('server gates inference on unchanged frames by default and allows MOTION_GA
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ choices: [{ message: { content: 'front' } }] }));
   });
-  const env = { VLM_MODEL: 'fixture', VLM_BASE_URL: 'http://127.0.0.1:' + port + '/v1' };
+  const env = { VLM_MODEL: 'fixture', VLM_PROVIDER: 'openai-compatible', VLM_BASE_URL: 'http://127.0.0.1:' + port + '/v1' };
   const gated = await monitor(t, env);
   assert.equal((await gated.post('/api/run?mode=model', {})).status, 201);
   await until(async () => ((await gated.snapshot()).reading?.frameMs ?? 0) >= 1000);

@@ -8,7 +8,7 @@ import { BreathingMonitor } from './breathing.ts';
 interface NurseryMonitorOptions {
   config: CameraNurseryConfig;
   sampleMs: number;
-  model?: LocalVlmDetector;
+  model?: Pick<LocalVlmDetector, 'analyzeNurseryExtras'>;
   rtspUrl?: string;
   onGesture: (event: GestureTriggerEvent, signal: AbortSignal) => Promise<string>;
   onEvent: (event: RollEvent) => void;
