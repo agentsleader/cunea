@@ -239,7 +239,7 @@ export type GestureCatalog = Record<GestureEventSummary['gesture'], {
 
 export type AuditEventKind =
   | 'viewer_connected' | 'guest_link_created' | 'guest_viewer_connected' | 'guest_link_revoked'
-  | 'photo_taken' | 'camera_paired' | 'camera_unpaired' | 'privacy_toggled' | 'gesture_triggered'
+  | 'photo_taken' | 'whatsapp_photo_sent' | 'camera_paired' | 'camera_unpaired' | 'privacy_toggled' | 'gesture_triggered'
   | 'safe_sleep_checked' | 'voice_clip_saved' | 'voice_clip_deleted';
 
 export interface AuditEntry {

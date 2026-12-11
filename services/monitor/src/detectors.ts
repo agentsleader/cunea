@@ -125,7 +125,7 @@ export function isPrivateDevboxHost(hostname: string): boolean {
     /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:ts\.net|local)$/.test(name);
 }
 
-const lookupPrivateDevbox: LookupFunction = (hostname, _options, callback) => {
+export const lookupPrivateDevbox: LookupFunction = (hostname, _options, callback) => {
   dns.lookup(hostname, { all: true, family: 4 }, (error, addresses) => {
     if (error) return callback(error, '', 4);
     const first = addresses[0];

@@ -110,6 +110,18 @@ function statusColors(config: JsonObject | undefined) {
   return { blue: colors.includes('blue'), red: colors.includes('red') };
 }
 
+async function runBounded<T>(tasks: ReadonlyArray<() => Promise<T>>, concurrency: number): Promise<T[]> {
+  const results = new Array<T>(tasks.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+    while (next < tasks.length) {
+      const index = next++;
+      results[index] = await tasks[index]();
+    }
+  }));
+  return results;
+}
+
 export class ThinginoControlsClient {
   readonly #request: ThinginoControlsRequest;
   #pending: Promise<void> = Promise.resolve();
@@ -122,16 +134,20 @@ export class ThinginoControlsClient {
     await this.#pending;
     const [config, privacyCaps, heartbeat, gpio, zoom, mic, speaker, micVolume, speakerVolume,
       micGain, micNoiseSuppression, micHighPass, micAgc, recording, timelapse, motion, rtsp] =
-      await Promise.all([
-        this.#read(agent(CONFIG)), this.#read(agent('/api/v1/capabilities/privacy')), this.#read(agent(HEARTBEAT)),
-        this.#read(GPIO_CONFIG), this.#read(`${ZOOM}?info=1`), this.#readSetting(MIC, 'mic_enabled'),
-        this.#readSetting(SPEAKER, 'spk_enabled'), this.#readSetting(MIC_VOLUME, 'mic_vol'),
-        this.#readSetting(SPEAKER_VOLUME, 'spk_vol'), this.#readSetting(MIC_GAIN, 'mic_gain'),
-        this.#readSetting(MIC_NOISE_SUPPRESSION, 'mic_noise_suppression'),
-        this.#readSetting(MIC_HIGH_PASS_FILTER, 'mic_high_pass_filter'),
-        this.#readSetting(MIC_AGC, 'mic_agc_enabled'), this.#read(agent('/api/v1/runtime/recording')),
-        this.#read(TIMELAPSE), this.#readSetting(MOTION, 'enabled'), this.#readSetting(RTSP_TLS, 'tls'),
-      ]);
+      await runBounded<unknown>([
+        () => this.#read(agent(CONFIG)), () => this.#read(agent('/api/v1/capabilities/privacy')), () => this.#read(agent(HEARTBEAT)),
+        () => this.#read(GPIO_CONFIG), () => this.#read(`${ZOOM}?info=1`), () => this.#readSetting(MIC, 'mic_enabled'),
+        () => this.#readSetting(SPEAKER, 'spk_enabled'), () => this.#readSetting(MIC_VOLUME, 'mic_vol'),
+        () => this.#readSetting(SPEAKER_VOLUME, 'spk_vol'), () => this.#readSetting(MIC_GAIN, 'mic_gain'),
+        () => this.#readSetting(MIC_NOISE_SUPPRESSION, 'mic_noise_suppression'),
+        () => this.#readSetting(MIC_HIGH_PASS_FILTER, 'mic_high_pass_filter'),
+        () => this.#readSetting(MIC_AGC, 'mic_agc_enabled'), () => this.#read(agent('/api/v1/runtime/recording')),
+        () => this.#read(TIMELAPSE), () => this.#readSetting(MOTION, 'enabled'), () => this.#readSetting(RTSP_TLS, 'tls'),
+      ], 3) as [
+        JsonObject | undefined, JsonObject | undefined, JsonObject | undefined, JsonObject | undefined,
+        JsonObject | undefined, unknown, unknown, unknown, unknown, unknown, unknown, unknown, unknown,
+        JsonObject | undefined, JsonObject | undefined, unknown, unknown,
+      ];
     const colors = statusColors(gpio);
     const statusLed = object(gpio?.led)?.startup_indicator;
     const image = object(config?.image);

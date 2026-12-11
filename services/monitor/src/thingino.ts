@@ -18,6 +18,9 @@ const LOGOUT = '/x/logout.cgi';
 const API_KEY = '/x/api-key.cgi';
 const BUTTON_PAIR = '/x/cunea-pair.cgi';
 const DAY_NIGHT = '/x/json-config-daynight.cgi';
+const RAPTOR_CONFIG = '/x/agent.cgi/api/v1/config';
+const RAPTOR_HEARTBEAT = '/x/agent.cgi/api/v1/runtime/heartbeat';
+const IMP_CONTROL = '/x/json-imp.cgi';
 const WIFI_SCAN = '/x/wifi-scan.cgi';
 const REBOOT = '/x/reboot.cgi';
 const interfaceNames: CameraInterfaceName[] = ['eth0', 'wlan0', 'usb0'];
@@ -233,6 +236,8 @@ function isMissingButtonCgi(response: CameraResponse) {
     response.headers['content-type']?.startsWith('text/html') && response.body.includes('window.location.replace("/")'));
 }
 
+const isMissingDayNightCgi = isMissingButtonCgi;
+
 function json(response: CameraResponse) {
   let data: unknown;
   try { data = JSON.parse(response.body); } catch { throw invalidResponse(); }
@@ -279,6 +284,7 @@ export class ThinginoClient {
   #auth?: Authentication;
   #revision = 0;
   #updatingNetwork = false;
+  #raptorDayNight = false;
 
   constructor(options: ThinginoOptions) {
     this.host = validateCameraHost(options.host);
@@ -428,7 +434,15 @@ export class ThinginoClient {
   }
 
   async getDayNightConfig(): Promise<CameraDayNightConfig> {
-    const result = json(await this.#send(await this.#currentAuth(), DAY_NIGHT));
+    const auth = await this.#currentAuth();
+    if (this.#raptorDayNight) return this.#getRaptorDayNight(auth);
+    const response = await this.#authenticatedExchange(auth, DAY_NIGHT, {});
+    if (isMissingDayNightCgi(response)) {
+      this.#raptorDayNight = true;
+      return this.#getRaptorDayNight(auth);
+    }
+    checkStatus(response);
+    const result = json(response);
     if (Object.hasOwn(result, 'error')) throw invalidResponse();
     return dayNightConfig(result, 'read');
   }
@@ -436,12 +450,71 @@ export class ThinginoClient {
   async updateDayNightConfig(value: unknown): Promise<CameraDayNightConfig> {
     const patch = dayNightConfig(value, 'patch');
     if (!Object.keys(patch).length) throw new ThinginoError(400, 'Enter at least one night vision change.');
-    const result = json(await this.#send(await this.#currentAuth(), DAY_NIGHT, { daynight: patch }));
+    const auth = await this.#currentAuth();
+    if (this.#raptorDayNight) return this.#updateRaptorDayNight(auth, patch);
+    const response = await this.#authenticatedExchange(auth, DAY_NIGHT, jsonPost({ daynight: patch }));
+    if (isMissingDayNightCgi(response)) {
+      this.#raptorDayNight = true;
+      return this.#updateRaptorDayNight(auth, patch);
+    }
+    checkStatus(response);
+    const result = json(response);
     if (Object.hasOwn(result, 'error')) throw invalidResponse();
     if (!containsPatch(result, patch)) {
       throw new ThinginoError(502, 'Thingino did not confirm the night vision changes.');
     }
     return dayNightConfig(result, 'read');
+  }
+
+  async #getRaptorDayNight(auth: Authentication): Promise<CameraDayNightConfig> {
+    const config = json(await this.#send(auth, RAPTOR_CONFIG));
+    const dn = isObject(config.daynight) ? config.daynight : undefined;
+    if (!dn) throw invalidResponse();
+    let heartbeat: Record<string, unknown> | undefined;
+    try {
+      heartbeat = json(await this.#send(auth, RAPTOR_HEARTBEAT));
+    } catch {
+      // Heartbeat is optional for day/night config reads.
+    }
+    const forceMode = dn.force_mode === 'day' || dn.force_mode === 'night' ? dn.force_mode : '';
+    const controls: NonNullable<CameraDayNightConfig['controls']> = {};
+    if (typeof heartbeat?.ircut_state === 'number' || typeof heartbeat?.ircut_state === 'boolean') controls.ircut = Boolean(heartbeat.ircut_state);
+    if (typeof heartbeat?.ir850_state === 'number' || typeof heartbeat?.ir850_state === 'boolean') controls.ir850 = Boolean(heartbeat.ir850_state);
+    if (typeof heartbeat?.ir940_state === 'number' || typeof heartbeat?.ir940_state === 'boolean') controls.ir940 = Boolean(heartbeat.ir940_state);
+    if (typeof heartbeat?.white_state === 'number' || typeof heartbeat?.white_state === 'boolean') controls.white = Boolean(heartbeat.white_state);
+    return {
+      ...(typeof dn.enabled === 'boolean' && { enabled: dn.enabled }),
+      force_mode: forceMode,
+      ...(Object.keys(controls).length > 0 && { controls }),
+    };
+  }
+
+  async #updateRaptorDayNight(auth: Authentication, patch: CameraDayNightConfig): Promise<CameraDayNightConfig> {
+    const commands: Array<{ cmd: string; val: string | number }> = [];
+    if (patch.force_mode === 'day' || patch.force_mode === 'night') {
+      commands.push({ cmd: 'daynight', val: patch.force_mode });
+    } else if (patch.force_mode === '' || patch.enabled === true) {
+      commands.push({ cmd: 'auto', val: 1 });
+    } else if (patch.enabled === false) {
+      commands.push({ cmd: 'auto', val: 0 });
+    }
+    if (patch.controls) {
+      for (const key of ['color', 'ircut', 'ir850', 'ir940', 'white'] as const) {
+        const value = patch.controls[key];
+        if (typeof value === 'boolean') commands.push({ cmd: key, val: value ? 1 : 0 });
+      }
+    }
+    for (const command of commands) {
+      const response = await this.#authenticatedExchange(auth, IMP_CONTROL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(command) + '\n',
+      });
+      checkStatus(response);
+    }
+    const updated = await this.#getRaptorDayNight(auth);
+    if (patch.force_mode !== undefined) updated.force_mode = patch.force_mode;
+    return updated;
   }
 
   async reboot(): Promise<{ rebooting: true }> {

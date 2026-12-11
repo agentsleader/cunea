@@ -6,6 +6,7 @@ import type { NurseryV2Status } from './nursery.ts';
 export type * from './camera.ts';
 export type * from './nursery.ts';
 export type * from './ecosystem.ts';
+export type * from './whatsapp.ts';
 export * from './mobile-session.ts';
 export { resolveServerUrl, validateMonitorServerUrl } from './server-config.ts';
 export { DEFAULT_CAMERA_STREAM } from './camera.ts';

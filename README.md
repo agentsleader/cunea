@@ -26,6 +26,7 @@ Cunea pulls a single RTSP/RTSPS feed from your LAN camera, fans it out over sub-
   - Open reference hardware blueprints under [hardware/](hardware/README.md) (ESP32-C6/S3 mmWave + Climate Sense Puck with compiled `firmware.ino`, and E-Ink Pebble Companion).
 - **Opt-in Home Wi-Fi Mobile Pairing** — set `LAN_BIND=1` to pair mobile clients directly on your local Wi-Fi using single-use 5-minute 6-digit codes + SHA-256 revocable bearer tokens (zero cloud, zero VPN required; revoking a device immediately closes active streams).
 - **Camera Discovery & Thingino Controls** — pure-Node mDNS discovery (`_thingino._tcp`, `_rtsp._tcp`, `_rtsps._tcp`, `_https._tcp`), opt-in ONVIF WS-Discovery, one-time API-key pairing, an optional [physical button pairing add-on](camera/cunea-pairing/README.md) for Thingino firmware, and hardware controls (nightlight, stealth LED, privacy shutter, zoom, mic DSP, microSD recording, timelapse).
+- **WhatsApp photo delivery** — send saved or live snapshots (and opt-in alert photos with 60s cooldown) via a self-hosted local WAHA bridge (LAN-only, QR scan) or official Meta WhatsApp Cloud API (`v22.0`).
 - **Scoped Guest Links & Verifiable Audit Log** — time-boxed read-only guest links with SHA-256 hashed tokens, SDP candidate stripping, server-side WebRTC stream cut-off on revoke, and a hash-chained tamper-evident JSONL audit log.
 
 ---
@@ -96,7 +97,7 @@ Write endpoints require the local browser-guard header `X-Cunea-Client: 1`.
 - **Mobile LAN pairing:** `GET /api/mobile/devices`, `POST /api/mobile/pair/start`, `POST /api/mobile/claim`, `DELETE /api/mobile/devices/:id`
 - **Cameras & discovery:** `GET /api/camera/discover[?onvif=1]`, `POST /api/camera/pair`, `POST /api/camera/watch`, `GET/POST /api/camera/controls`
 - **Nursery engine:** `GET/POST /api/nursery/config`, `POST /api/nursery/safe-sleep`, `GET /api/nursery/sleep-coach`, `GET /api/nursery/dossier`, `GET/POST/DELETE /api/nursery/voice-clips`, `GET /api/nursery/gestures`, `GET /api/nursery/sleep`, `GET /api/nursery/audit`
-- **Clips & snapshots:** `GET /api/clips`, `POST /api/clips/capture`, `GET /api/clips/:id/video`, `POST /api/clips/:id/milestone`, `GET/POST/DELETE /api/snapshots`
+- **Clips & snapshots:** `GET /api/clips`, `POST /api/clips/capture`, `GET /api/clips/:id/video`, `POST /api/clips/:id/milestone`, `GET/POST/DELETE /api/snapshots`, `GET/POST /api/whatsapp/config`, `POST /api/snapshots/:id/whatsapp`, `POST /api/whatsapp/send-live`
 - **Spatial nodes, packs & MCP:** `GET /api/nodes`, `POST /api/nodes/pair/start`, `POST /api/nodes/claim`, `POST /api/nodes/:id/telemetry`, `GET/POST /api/packs`, `GET/POST/DELETE /api/automations`, `POST /api/mcp`
 - **Guest links:** `GET/POST /api/guests`, `POST /api/guests/revoke`, `GET /guest/:token` (returns authorized SSE + WebRTC endpoints as JSON)
 

@@ -36,6 +36,7 @@ import { GuestLinkStore } from './guest-links.ts';
 import type { GuestLinkAccess } from './guest-links.ts';
 import { AuditLog } from './audit-log.ts';
 import type { AuditEvent } from './audit-log.ts';
+import { WhatsAppError, WhatsAppStore } from './whatsapp.ts';
 import { ClimateTracker } from './nursery-sensors.ts';
 import type { NurseryClimateReading } from './nursery-sensors.ts';
 import { GESTURE_CATALOG } from './gestures.ts';
@@ -66,9 +67,10 @@ const pins = await CameraCertPins.open();
 const cameras = await CameraRegistry.open(resolve(homedir(), '.cunea', 'cameras.json'), pins);
 const photos = new SnapshotStore();
 const nurseryDirectory = resolve(homedir(), '.cunea');
-const [nurseryConfigs, sleepLog] = await Promise.all([
+const [nurseryConfigs, sleepLog, whatsapp] = await Promise.all([
   NurseryConfigStore.open(resolve(nurseryDirectory, 'nursery-config.json')),
   SleepLog.open(resolve(nurseryDirectory, 'sleep-log.jsonl')),
+  WhatsAppStore.open(resolve(nurseryDirectory, 'whatsapp.json')),
 ]);
 const guestLinks = GuestLinkStore.open(resolve(nurseryDirectory, 'guest-links.json'), {
   onRevoke: stopGuestMedia,
@@ -418,6 +420,30 @@ function recordSpatialAlert(cameraId: string, kind: 'roll' | 'sound',
   spatialEvents.emit({ id, kind: kind + '_alert', nodeId: cameraId,
     room: cameras.profile(cameraId)?.name ?? 'Nursery', dataTier: 'semantic_only',
     summary: message, payload: {}, recordedAt: detectedAt });
+  queueAlertPhoto(cameraId, message);
+}
+
+function currentCameraPhoto() {
+  return session?.snapshot().status === 'online' ? session.liveFrame() : undefined;
+}
+
+async function sendWhatsAppPhoto(jpeg: Buffer, cameraId: string, actor: string, caption?: string, signal?: AbortSignal) {
+  const result = await whatsapp.sendPhoto({ jpeg, caption, signal });
+  recordAudit({ kind: 'whatsapp_photo_sent', actor, cameraId, detail: result.provider });
+  return result;
+}
+
+function queueAlertPhoto(cameraId: string, caption: string) {
+  const { configured, autoAlertPhotos } = whatsapp.getPublicConfig();
+  if (!configured || !autoAlertPhotos || !whatsapp.canAutoSend() || cameraId !== activeCameraId) return;
+  const jpeg = currentCameraPhoto();
+  const signal = activeRtsp?.lifetime.signal;
+  if (!jpeg || !signal) return;
+  whatsapp.markAutoSent();
+  setImmediate(() => {
+    if (signal.aborted || !whatsapp.getPublicConfig().autoAlertPhotos) return;
+    void sendWhatsAppPhoto(jpeg, cameraId, 'Automatic alert', caption, signal).catch(() => undefined);
+  });
 }
 
 function recordSleepPosition(cameraId: string, position: Position) {
@@ -1109,6 +1135,67 @@ async function handleSnapshots(req: IncomingMessage, res: ServerResponse, url: U
     return respond(res, 201, photo);
   } catch (error) {
     if (error instanceof SnapshotError || error instanceof ThinginoError) {
+      return respond(res, error.status, { error: error.message });
+    }
+    throw error;
+  }
+}
+
+async function readWhatsAppCaption(req: IncomingMessage): Promise<string | undefined> {
+  if (req.headers['content-length'] === '0' ||
+      (req.headers['content-length'] === undefined && req.headers['transfer-encoding'] === undefined)) return;
+  const body = await readCameraBody(req);
+  const caption = (body as { caption?: unknown } | null)?.caption;
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      (caption !== undefined && (typeof caption !== 'string' || caption.length > 1024))) {
+    throw new WhatsAppError(400, 'Send an optional caption of up to 1024 characters.');
+  }
+  return caption;
+}
+
+async function handleWhatsApp(req: IncomingMessage, res: ServerResponse, url: URL, loopback: boolean) {
+  const config = url.pathname === '/api/whatsapp/config';
+  const live = url.pathname === '/api/whatsapp/send-live';
+  const id = /^\/api\/snapshots\/([^/]+)\/whatsapp$/.exec(url.pathname)?.[1];
+  if (!config && !live && !id) return respond(res, 404, { error: 'WhatsApp endpoint unavailable.' });
+  if (config && req.method === 'GET') {
+    if (!sameOrigin(req, true)) return respond(res, 403, { error: 'Open the monitor viewer.' });
+    return respond(res, 200, whatsapp.getPublicConfig());
+  }
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', config ? 'GET, POST' : 'POST');
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+  if (!localViewer(req) || (config && (!loopback || req.headers['x-cunea-client'] !== '1'))) {
+    return respond(res, 403, { error: 'Open WhatsApp settings or Photos from the monitor viewer.' });
+  }
+
+  try {
+    if (config) return respond(res, 200, await whatsapp.update(await readCameraBody(req, 16 * 1024)));
+    const caption = await readWhatsAppCaption(req);
+    const request = new AbortController();
+    const close = () => request.abort();
+    res.once('close', close);
+    if (res.destroyed) close();
+    try {
+      const actor = pairedRequests.has(req) ? 'Paired viewer' : 'Local viewer';
+      if (live) {
+        if (!whatsapp.getPublicConfig().configured) {
+          throw new WhatsAppError(400, 'Set up WhatsApp photo sending in Settings.');
+        }
+        const cameraId = activeCameraId;
+        const jpeg = currentCameraPhoto();
+        if (!cameraId || !jpeg) throw new WhatsAppError(409, 'Wait for a live camera frame and try again.');
+        return respond(res, 200, await sendWhatsAppPhoto(jpeg, cameraId, actor, caption, request.signal));
+      }
+      const stored = await photos.read(id!);
+      if (!stored) return respond(res, 404, { error: 'Photo not found.' });
+      return respond(res, 200, await sendWhatsAppPhoto(stored.jpeg, stored.photo.cameraId, actor, caption, request.signal));
+    } finally {
+      res.off('close', close);
+    }
+  } catch (error) {
+    if (error instanceof WhatsAppError || error instanceof SnapshotError || error instanceof ThinginoError) {
       return respond(res, error.status, { error: error.message });
     }
     throw error;
@@ -1864,6 +1951,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     rememberMobileResponse(device.id, res);
   }
   if (url.pathname.startsWith('/api/mobile/')) return handleMobile(req, res, url, loopback);
+  if (url.pathname.startsWith('/api/whatsapp/') || /^\/api\/snapshots\/[^/]+\/whatsapp$/.test(url.pathname)) {
+    return handleWhatsApp(req, res, url, loopback);
+  }
   if (/^\/api\/(?:nodes|packs|automations|mcp)(?:\/|$)/.test(url.pathname)) return handleSpatial(req, res, url);
   if (/^\/api\/clips(?:\/|$)/.test(url.pathname)) return handleClips(req, res, url);
   if (url.pathname.startsWith('/guest/') || url.pathname.startsWith('/api/guest/')) return handleGuest(req, res, url);
