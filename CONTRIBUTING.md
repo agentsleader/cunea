@@ -23,6 +23,7 @@ npm test
    - Keep external network calls opt-in and explicitly documented.
 3. **Keep shared contracts additive** — breaking changes to `packages/shared/` or HTTP/SSE payloads should be discussed in an issue first.
 4. **No personal or device identifiers** — do not commit real camera IPs, MAC addresses, SSIDs, local home paths, or personal media.
+5. **Use Conventional Commits** — commit messages and pull request titles must follow [Conventional Commits](https://www.conventionalcommits.org/) (for example: `feat: ...`, `fix(audio): ...`, `docs: ...`, `refactor: ...`, `test: ...`, `ci: ...`, `chore: ...`).
 
 ## Contributor License Agreement (CLA)
 
