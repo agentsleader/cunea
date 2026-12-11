@@ -1,5 +1,7 @@
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
+import { answerNurseryQuestion, SPATIAL_QA_MCP_TOOL } from './spatial-qa.ts';
+import type { SpatialQaAnswer, SpatialQaContext } from './spatial-qa.ts';
 
 const PROTOCOL_VERSION = '2024-11-05';
 const MAX_EVENTS = 50;
@@ -14,6 +16,8 @@ export interface SpatialMcpContext {
   getRecentEvents(limit: number): Awaitable<unknown>;
   listPacks(): Awaitable<unknown>;
   getAuditSummary(): Awaitable<unknown>;
+  getSpatialQaContext?(): Awaitable<SpatialQaContext>;
+  askNursery?(question: string): Awaitable<SpatialQaAnswer | unknown>;
 }
 
 type RpcId = string | number | null;
@@ -121,6 +125,14 @@ const projections = {
   get_audit_summary: {
     entries: [auditEntry], count: 'number', retainedFrom: 'number', integrity: 'text', verified: 'boolean',
   },
+  ask_nursery: {
+    question: 'text',
+    intent: 'text',
+    answer: 'text',
+    highlights: ['text'],
+    matchingClipIds: ['text'],
+    generatedAt: 'text',
+  },
 } as const satisfies Record<string, Schema>;
 
 const tools = {
@@ -177,22 +189,46 @@ export async function handleMcpJsonRpc(request: unknown, context: SpatialMcpCont
         return rpcError(responseId, '-32600');
       case 'ping':
         return validParams(params, []) ? success({}) : invalidParams();
-      case 'tools/list':
+      case 'tools/list': {
         if (!validParams(params, [])) return invalidParams();
-        return success({
-          tools: Object.entries(tools).map(([name, { description }]) => ({
-            name, description,
+        const hasAskNursery = typeof context.askNursery === 'function' || typeof context.getSpatialQaContext === 'function';
+        const listedTools: unknown[] = Object.entries(tools).map(([name, { description }]) => ({
+          name, description,
+          inputSchema: {
+            type: 'object', additionalProperties: false,
+            properties: name === 'get_recent_events' ? {
+              limit: { type: 'integer', minimum: 1, maximum: MAX_EVENTS, default: 20 },
+            } : {},
+          },
+        }));
+        if (hasAskNursery) {
+          listedTools.push({
+            name: SPATIAL_QA_MCP_TOOL.name,
+            description: SPATIAL_QA_MCP_TOOL.description,
             inputSchema: {
-              type: 'object', additionalProperties: false,
-              properties: name === 'get_recent_events' ? {
-                limit: { type: 'integer', minimum: 1, maximum: MAX_EVENTS, default: 20 },
-              } : {},
+              ...SPATIAL_QA_MCP_TOOL.inputSchema,
+              additionalProperties: false,
             },
-          })),
-        });
+          });
+        }
+        return success({ tools: listedTools });
+      }
       case 'tools/call': {
         if (!isRecord(params) || !validParams(params, ['name', 'arguments']) || typeof params.name !== 'string') {
           return invalidParams();
+        }
+        if (params.name === SPATIAL_QA_MCP_TOOL.name) {
+          const hasAskNursery = typeof context.askNursery === 'function' || typeof context.getSpatialQaContext === 'function';
+          if (!hasAskNursery) return rpcError(responseId, '-32602', 'Unknown tool');
+          const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
+          if (!isRecord(args) || Object.keys(args).some((key) => key !== 'question')) return invalidParams();
+          const question = args.question;
+          if (typeof question !== 'string' || !question.trim() || question.length > 500) return invalidParams();
+          const data = context.askNursery
+            ? await context.askNursery(question)
+            : answerNurseryQuestion(question, await context.getSpatialQaContext!());
+          const projected = project(data, projections.ask_nursery, 100);
+          return success({ content: [{ type: 'text', text: JSON.stringify(projected ?? null) }] });
         }
         if (!Object.hasOwn(tools, params.name)) return rpcError(responseId, '-32602', 'Unknown tool');
         const name = params.name as keyof typeof tools;

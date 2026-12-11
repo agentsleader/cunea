@@ -60,6 +60,15 @@ import type { VisionProviderKind } from './vision-providers.ts';
 import { HomeAssistantBridge } from './ha-bridge.ts';
 import { createRemoteTransportManager } from './remote-transport.ts';
 import type { RemoteApiRequest, RemoteApiResponse, TransportConfigPatch } from './remote-transport.ts';
+import { buildSoothingCurtain, NoiseMaskingShield } from './sound-curtain.ts';
+import type { CurtainSoundKind, ShieldTriggerEvent } from './sound-curtain.ts';
+import { buildMorningHighlightReel, GrowthTimelapseStore, sanitizeCameraId } from './timelapse-reel.ts';
+import { answerNurseryQuestion } from './spatial-qa.ts';
+import type { SpatialQaContext } from './spatial-qa.ts';
+import { AirGapTracker, TallyLightController } from './privacy-telemetry.ts';
+import type { ViewerKind } from './privacy-telemetry.ts';
+import { ApplePoseRuntime, CenterStageTracker, PosePhysicsTracker } from './pose-engine.ts';
+import type { PoseObservation } from './pose-engine.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixture = resolve(root, 'fixtures/staged-roll.mp4');
@@ -82,6 +91,48 @@ const climate = new ClimateTracker();
 let climateCameraId: string | undefined;
 const clipStore = new EventClipStore(resolve(nurseryDirectory, 'clips'));
 let recentClips = await clipStore.list().catch((): EventClipRecord[] => []);
+const timelapseStore = new GrowthTimelapseStore(nurseryDirectory);
+const morningReelPath = resolve(nurseryDirectory, 'timelapse', 'morning-highlight.mp4');
+const lastTimelapsePaths = new Map<string, string>();
+const tallyLight = new TallyLightController({
+  enabled: false,
+  setLed: async (enabled) => {
+    const id = activeCameraId ?? cameras.selectedId;
+    const camera = id ? cameras.get(id) : undefined;
+    if (camera) await camera.controls.setStatusLed(enabled);
+  },
+  onError: () => undefined,
+});
+const airGap = new AirGapTracker({
+  tallyLight,
+  auditChainValid: () => auditLog.verifyIntegrity(),
+});
+const poseRuntime = new ApplePoseRuntime();
+const posePhysics = new PosePhysicsTracker();
+const centerStage = new CenterStageTracker({ enabled: false });
+let poseEnabled = false;
+let lastPoseObservation: PoseObservation | null = null;
+let lastPoseFrameAt = 0;
+let poseInFlight = false;
+let shieldEnabled = false;
+let lastShieldTrigger: Omit<ShieldTriggerEvent, 'pcm' | 'audio'> | null = null;
+const noiseShield = new NoiseMaskingShield({
+  enabled: true,
+  kind: 'brown',
+  durationSeconds: 20,
+  onTriggerShield: (event) => {
+    const { pcm: _pcm, audio, ...meta } = event;
+    lastShieldTrigger = meta;
+    const active = router;
+    if (!active?.running || session?.snapshot().status !== 'online' || talkNegotiations || Date.now() < soothingUntil) {
+      return;
+    }
+    soothingUntil = Date.now() + event.durationSeconds * 1_000;
+    void active.setSoothingAudio(audio).catch(() => undefined);
+    publish();
+  },
+});
+noiseShield.pause();
 const spatialEvents = new SpatialEventBus();
 const nodes = new SpatialNodeRegistry(resolve(nurseryDirectory, 'nodes.json'), spatialEvents);
 const packs = new PackRegistry(resolve(nurseryDirectory, 'packs.json'));
@@ -284,6 +335,7 @@ function sendSnapshot(res: ServerResponse, message: string) {
     guestClients.delete(res);
   } else {
     res.write(message);
+    airGap.recordLocal(Buffer.byteLength(message));
   }
 }
 
@@ -332,8 +384,13 @@ function clearPlayback() {
   activeRtsp?.lifetime.abort();
   activeRtsp = undefined;
   cancelSoothing();
+  noiseShield.reset({ preserveCooldown: true });
   activeAudio = undefined;
   autoSootheAfter = 0;
+  posePhysics.reset();
+  centerStage.reset();
+  lastPoseObservation = null;
+  lastPoseFrameAt = 0;
   session?.dispose();
   session = undefined;
   lastSleepPosition = UNKNOWN_POSITION;
@@ -354,11 +411,48 @@ function stopPlayback() {
 }
 
 function liveSampling(detector: unknown, gesturesEnabled?: boolean) {
-  const previewOnly = !detector && !gesturesEnabled;
+  const previewOnly = !detector && !gesturesEnabled && !poseEnabled;
   const effectiveSampleMs = previewOnly && !process.env.SAMPLE_MS
     ? Math.min(1_000, Math.floor(config.stallMs / 2))
     : sampleMs;
   return { previewOnly, effectiveSampleMs };
+}
+
+function poseStatus() {
+  return {
+    enabled: poseEnabled,
+    available: poseRuntime.available,
+    observation: lastPoseObservation,
+    physics: posePhysics.getState(),
+    centerStage: centerStage.getFrame(),
+  };
+}
+
+function shieldStatus() {
+  return {
+    enabled: shieldEnabled,
+    baselineDb: noiseShield.getBaselineDb() ?? null,
+    lastTrigger: lastShieldTrigger,
+  };
+}
+
+function handlePoseFrame(jpeg: Buffer, signal: AbortSignal) {
+  if (!poseEnabled || poseInFlight || signal.aborted) return;
+  const now = Date.now();
+  if (now - lastPoseFrameAt < 500) return;
+  lastPoseFrameAt = now;
+  poseInFlight = true;
+  void poseRuntime.detect(jpeg, now).then((observation) => {
+    if (!poseEnabled || signal.aborted) return;
+    if (observation) {
+      lastPoseObservation = observation;
+      posePhysics.update(observation);
+      centerStage.update(observation, observation.timestampMs);
+      publish();
+    }
+  }).catch(() => undefined).finally(() => {
+    poseInFlight = false;
+  });
 }
 
 function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['rollWindows'] = null) {
@@ -391,7 +485,10 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
     posterUrl: input.kind === 'clip' && input.path === fixture ? '/media/poster.jpg' : null,
     rollWindows: isTest ? TEST_ROLLS : mode === 'model' ? modelLabels : null,
     ...(id && monitoring && {
-      onLiveFrame: (frame, signal) => monitoring.frame(frame, signal),
+      onLiveFrame: (frame, signal) => {
+        monitoring.frame(frame, signal);
+        handlePoseFrame(frame.jpeg, signal);
+      },
       onPositionChange: (position) => recordSleepPosition(id, position),
       alertsPaused: () => monitoring.alertsPaused,
     }),
@@ -468,6 +565,7 @@ function currentCameraPhoto() {
 
 async function sendWhatsAppPhoto(jpeg: Buffer, cameraId: string, actor: string, caption?: string, signal?: AbortSignal) {
   const result = await whatsapp.sendPhoto({ jpeg, caption, signal });
+  airGap.recordExternal(jpeg.length, result.provider);
   recordAudit({ kind: 'whatsapp_photo_sent', actor, cameraId, detail: result.provider });
   return result;
 }
@@ -831,6 +929,7 @@ function finishSoothing(trial: NonNullable<typeof soothingTrial>, settled: boole
 function trackSoothingAudio(level: SoundLevel) {
   const now = Date.now();
   activeAudio = { level, at: now };
+  if (shieldEnabled) noiseShield.observeDb(level.db, now);
   const trial = soothingTrial;
   if (!trial) return;
   trial.lastLevelAt = now;
@@ -846,13 +945,18 @@ function trackSoothingAudio(level: SoundLevel) {
   }
 }
 
+const CURTAIN_SOUNDS = new Set<CurtainSoundKind>(['brown', 'pink', 'rain', 'womb']);
+function isCurtainSound(value: unknown): value is CurtainSoundKind {
+  return typeof value === 'string' && CURTAIN_SOUNDS.has(value as CurtainSoundKind);
+}
+
 async function sootheCamera(id: string | undefined, body: unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
       Object.keys(body).some((key) => key !== 'sound' && key !== 'durationSeconds')) {
     throw new ThinginoError(400, 'Choose a soothing sound or stop playback.');
   }
   const { sound, durationSeconds } = body as { sound?: unknown; durationSeconds?: unknown };
-  if (sound !== 'stop' && !isSoothingSelection(sound)) {
+  if (sound !== 'stop' && !isSoothingSelection(sound) && !isCurtainSound(sound)) {
     throw new ThinginoError(400, 'Choose a soothing sound or stop playback.');
   }
   if (durationSeconds !== undefined &&
@@ -862,7 +966,7 @@ async function sootheCamera(id: string | undefined, body: unknown) {
   await playCameraSound(id, sound, durationSeconds);
 }
 
-async function playCameraSound(id: string | undefined, selection: SoothingSelection | 'stop', seconds = 8,
+async function playCameraSound(id: string | undefined, selection: SoothingSelection | CurtainSoundKind | 'stop', seconds = 8,
   automatic = false, alertDb?: number) {
   const active = router;
   const online = () => session?.snapshot().status === 'online';
@@ -886,7 +990,7 @@ async function playCameraSound(id: string | undefined, selection: SoothingSelect
   soothingUntil = Date.now() + duration * 1_000;
   if (automatic) autoSootheAfter = soothingUntil + 30_000;
   try {
-    const sound = selection === 'adaptive' || (automatic && !availableSounds().includes(selection))
+    const sound = selection === 'adaptive' || (automatic && !isCurtainSound(selection) && !availableSounds().includes(selection))
       ? await recommendSound(id) : selection;
     const current = () => requestId === soothingRequest && active === router && !talkNegotiations && online();
     const clipId = sound.startsWith('clip:') ? sound.slice(5) : undefined;
@@ -901,15 +1005,22 @@ async function playCameraSound(id: string | undefined, selection: SoothingSelect
       await send({ pcm, format: 'pcm_s16le', sampleRate: 16000, channels: 1 }).catch(() => {
         throw new ThinginoError(502, 'Thingino could not play the voice clip over the speaker backchannel.');
       });
+    } else if (isCurtainSound(sound)) {
+      const curtainAudio = buildSoothingCurtain(sound, { durationSeconds: duration });
+      await send(curtainAudio).catch(() => {
+        throw new ThinginoError(502, 'Thingino could not play the sound curtain over the speaker backchannel.');
+      });
     } else if (sound === 'shush' || sound === 'white_noise' || sound === 'lullaby') {
       await playSoothingAudio(sound, send, duration);
     }
     if (!current()) return;
     soothingUntil = Date.now() + duration * 1_000;
     if (automatic) autoSootheAfter = soothingUntil + 30_000;
-    const timer = setTimeout(() => finishSoothing(trial, false), duration * 1_000).unref();
-    const trial: NonNullable<typeof soothingTrial> = { cameraId: id, sound, startedAt, peakDb, timer };
-    soothingTrial = trial;
+    if (!isCurtainSound(sound)) {
+      const timer = setTimeout(() => finishSoothing(trial, false), duration * 1_000).unref();
+      const trial: NonNullable<typeof soothingTrial> = { cameraId: id, sound, startedAt, peakDb, timer };
+      soothingTrial = trial;
+    }
   } catch (error) {
     if (requestId === soothingRequest) {
       cancelSoothing();
@@ -1387,9 +1498,50 @@ const nurseryRoutes: Record<string, readonly string[]> = {
   '/api/nursery/safe-sleep': ['POST'],
   '/api/nursery/pause': ['POST'],
   '/api/nursery/voice-clips': ['GET', 'POST'],
+  '/api/nursery/shield': ['GET', 'POST'],
+  '/api/nursery/timelapse': ['GET'],
+  '/api/nursery/timelapse/capture': ['POST'],
+  '/api/nursery/timelapse/export': ['POST'],
+  '/api/nursery/timelapse/video': ['GET', 'HEAD'],
+  '/api/nursery/morning-reel': ['POST'],
+  '/api/nursery/morning-reel/video': ['GET', 'HEAD'],
+  '/api/nursery/ask': ['POST'],
+  '/api/nursery/pose': ['GET', 'POST'],
   '/api/guests': ['GET', 'POST'],
   '/api/guests/revoke': ['POST'],
 };
+
+async function readOptionalJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (req.headers['content-length'] === '0' ||
+      (req.headers['content-length'] === undefined && req.headers['transfer-encoding'] === undefined)) {
+    return {};
+  }
+  const body = await readCameraBody(req);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ThinginoError(400, 'Expected a JSON object.');
+  }
+  return body as Record<string, unknown>;
+}
+
+async function buildSpatialQaContext(requestedCameraId?: string): Promise<SpatialQaContext> {
+  const cameraId = requestedCameraId ?? activeCameraId ?? cameras.selectedId;
+  const camera = cameraId ? cameras.profile(cameraId) : undefined;
+  const [sleepEntries, clips] = await Promise.all([
+    cameraId ? sleepLog.read(cameraId) : Promise.resolve([]),
+    cameraId ? clipStore.list(cameraId) : clipStore.list(),
+  ]);
+  const now = Date.now();
+  return {
+    cameraName: camera?.name ?? 'Nursery',
+    sleepEntries,
+    sleepCoach: coachReport(sleepEntries, now),
+    clips,
+    auditEntries: auditLog.recent(200),
+    climate: !cameraId || climateCameraId === cameraId || climateCameraId === undefined ? climate.latest() : null,
+    nodes: nodes.listNodes(),
+    now,
+  };
+}
 
 function selectedNurseryCamera(url: URL) {
   const id = url.searchParams.get('id') ?? activeCameraId ?? cameras.selectedId;
@@ -1512,7 +1664,12 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   const write = req.method === 'POST' || req.method === 'DELETE';
-  if (!sameOrigin(req, req.method === 'GET' && url.pathname === '/api/nursery/dossier') || (write && !localViewer(req))) {
+  const allowDirect = (req.method === 'GET' || req.method === 'HEAD') && (
+    url.pathname === '/api/nursery/dossier' ||
+    url.pathname === '/api/nursery/timelapse/video' ||
+    url.pathname === '/api/nursery/morning-reel/video'
+  );
+  if (!sameOrigin(req, allowDirect) || (write && !localViewer(req))) {
     return respond(res, 403, { error: 'Open nursery settings from the local viewer.' });
   }
   const clipId = /^\/api\/nursery\/voice-clips\/([a-f0-9-]{8,64})$/.exec(url.pathname)?.[1];
@@ -1603,6 +1760,156 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
       }
       case '/api/nursery/gestures':
         return respond(res, 200, { available: process.platform === 'darwin', catalog: GESTURE_CATALOG });
+      case '/api/nursery/shield': {
+        if (!write) return respond(res, 200, shieldStatus());
+        const enabled = enabledSetting(await readCameraBody(req));
+        shieldEnabled = enabled;
+        if (enabled) {
+          noiseShield.reset({ preserveCooldown: true });
+          noiseShield.resume();
+        } else {
+          noiseShield.pause();
+        }
+        publish();
+        return respond(res, 200, shieldStatus());
+      }
+      case '/api/nursery/timelapse': {
+        const requested = url.searchParams.get('cameraId') ?? url.searchParams.get('id');
+        const cameraId = requested ?? activeCameraId ?? cameras.selectedId;
+        if (requested && !cameras.profile(requested)) throw new ThinginoError(404, 'Choose a saved camera.');
+        if (!cameraId || !cameras.profile(cameraId)) {
+          return respond(res, 200, { cameraId: null, totalDays: 0, firstDate: null, lastDate: null, days: [] });
+        }
+        return respond(res, 200, await timelapseStore.listDays(cameraId));
+      }
+      case '/api/nursery/timelapse/capture': {
+        const body = await readOptionalJsonBody(req);
+        const requested = typeof body.cameraId === 'string'
+          ? body.cameraId
+          : (url.searchParams.get('cameraId') ?? url.searchParams.get('id'));
+        const cameraId = requested ?? activeCameraId ?? cameras.selectedId;
+        if (!cameraId || !cameras.profile(cameraId)) throw new ThinginoError(404, 'Choose a saved camera.');
+        let jpeg = cameraId === activeCameraId ? session?.liveFrame() : undefined;
+        if (!jpeg && cameraId === activeCameraId && activeRtsp) {
+          jpeg = await captureLivePhoto(activeRtsp.url, activeRtsp.lifetime.signal).catch(() => undefined);
+        }
+        if (!jpeg) throw new ThinginoError(409, 'Wait for a live camera frame and try again.');
+        const saved = await timelapseStore.recordDailyFrame(cameraId, jpeg, { force: true });
+        return respond(res, 201, saved);
+      }
+      case '/api/nursery/timelapse/export': {
+        const body = await readOptionalJsonBody(req);
+        const requested = typeof body.cameraId === 'string'
+          ? body.cameraId
+          : (url.searchParams.get('cameraId') ?? url.searchParams.get('id'));
+        const cameraId = requested ?? activeCameraId ?? cameras.selectedId;
+        if (!cameraId || !cameras.profile(cameraId)) throw new ThinginoError(404, 'Choose a saved camera.');
+        const fps = body.fps;
+        if (fps !== undefined && (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0.5 || fps > 60)) {
+          throw new ThinginoError(400, 'Choose a timelapse frame rate between 0.5 and 60 fps.');
+        }
+        try {
+          const exported = await timelapseStore.exportTimelapseMp4(cameraId, fps !== undefined ? { fps } : {});
+          lastTimelapsePaths.set(cameraId, exported.path);
+          return respond(res, 200, {
+            ...exported,
+            url: '/api/nursery/timelapse/video?cameraId=' + encodeURIComponent(cameraId),
+          });
+        } catch (error) {
+          if (error instanceof Error && /^No (?:daily timelapse|readable JPEG) frames/.test(error.message)) {
+            throw new ThinginoError(409, error.message);
+          }
+          throw error;
+        }
+      }
+      case '/api/nursery/timelapse/video': {
+        const requested = url.searchParams.get('cameraId') ?? url.searchParams.get('id');
+        const cameraId = requested ?? activeCameraId ?? cameras.selectedId;
+        if (!cameraId || !cameras.profile(cameraId)) {
+          return respond(res, 404, { error: 'Timelapse video unavailable.' });
+        }
+        const videoPath = lastTimelapsePaths.get(cameraId) ??
+          resolve(nurseryDirectory, 'timelapse', sanitizeCameraId(cameraId), 'timelapse.mp4');
+        if (url.searchParams.get('download') === '1') {
+          res.setHeader('Content-Disposition', 'attachment; filename="timelapse.mp4"');
+        }
+        return await sendFile(req, res, videoPath);
+      }
+      case '/api/nursery/morning-reel': {
+        const body = await readOptionalJsonBody(req);
+        const { cameraId, windowHours, maxClips, maxDurationSeconds } = body;
+        if (cameraId !== undefined && (typeof cameraId !== 'string' || !cameras.profile(cameraId))) {
+          throw new ThinginoError(404, 'Choose a saved camera.');
+        }
+        if (windowHours !== undefined && (typeof windowHours !== 'number' || !Number.isFinite(windowHours) || windowHours <= 0 || windowHours > 168)) {
+          throw new ThinginoError(400, 'Choose a morning reel window up to 168 hours.');
+        }
+        if (maxClips !== undefined && (typeof maxClips !== 'number' || !Number.isInteger(maxClips) || maxClips < 1 || maxClips > 20)) {
+          throw new ThinginoError(400, 'Choose between 1 and 20 highlight clips.');
+        }
+        if (maxDurationSeconds !== undefined && (typeof maxDurationSeconds !== 'number' || !Number.isFinite(maxDurationSeconds) || maxDurationSeconds <= 0 || maxDurationSeconds > 180)) {
+          throw new ThinginoError(400, 'Choose a highlight reel duration up to 180 seconds.');
+        }
+        const clips = await clipStore.list(cameraId);
+        try {
+          const reel = await buildMorningHighlightReel(clips, {
+            outPath: morningReelPath,
+            resolveClipPath: async (clip) => (await clipStore.readClip(clip.id))?.path ?? null,
+            ...(windowHours !== undefined && { windowHours }),
+            ...(maxClips !== undefined && { maxClips }),
+            ...(maxDurationSeconds !== undefined && { maxDurationSeconds }),
+          });
+          return respond(res, 200, { ...reel, url: '/api/nursery/morning-reel/video' });
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith('No eligible clips')) {
+            throw new ThinginoError(409, error.message);
+          }
+          throw error;
+        }
+      }
+      case '/api/nursery/morning-reel/video': {
+        if (url.searchParams.get('download') === '1') {
+          res.setHeader('Content-Disposition', 'attachment; filename="morning-highlight.mp4"');
+        }
+        return await sendFile(req, res, morningReelPath);
+      }
+      case '/api/nursery/ask': {
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter a question about the nursery.');
+        }
+        const { question, cameraId } = body as { question?: unknown; cameraId?: unknown };
+        if (typeof question !== 'string' || !question.trim() || question.length > 500) {
+          throw new ThinginoError(400, 'Enter a nursery question up to 500 characters.');
+        }
+        if (cameraId !== undefined && (typeof cameraId !== 'string' || !cameras.profile(cameraId))) {
+          throw new ThinginoError(404, 'Choose a saved camera.');
+        }
+        const qaContext = await buildSpatialQaContext(cameraId);
+        return respond(res, 200, answerNurseryQuestion(question, qaContext));
+      }
+      case '/api/nursery/pose': {
+        if (!write) return respond(res, 200, poseStatus());
+        const enabled = enabledSetting(await readCameraBody(req));
+        poseEnabled = enabled;
+        centerStage.setEnabled(enabled);
+        if (enabled) {
+          await poseRuntime.start();
+        } else {
+          posePhysics.reset();
+          centerStage.reset();
+          lastPoseObservation = null;
+          lastPoseFrameAt = 0;
+        }
+        if (activeCameraId) {
+          const cfg = nurseryConfigs.get(activeCameraId);
+          const detector = modelFor(cfg.cribRoi);
+          const { previewOnly, effectiveSampleMs } = liveSampling(detector, cfg.gesturesEnabled);
+          session?.setSampling(effectiveSampleMs, previewOnly);
+        }
+        publish();
+        return respond(res, 200, poseStatus());
+      }
       case '/api/guests': {
         if (!write) return respond(res, 200, { links: guestLinks.list() });
         const body = await readCameraBody(req);
@@ -1632,6 +1939,36 @@ function privateResponse(res: ServerResponse) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
+}
+
+async function handlePrivacy(req: IncomingMessage, res: ServerResponse, url: URL) {
+  privateResponse(res);
+  const write = req.method === 'POST';
+  if (!sameOrigin(req) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Open privacy settings from the local viewer.' });
+  }
+  try {
+    if (url.pathname === '/api/privacy/posture') {
+      if (req.method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      return respond(res, 200, airGap.getPosture());
+    }
+    if (url.pathname === '/api/privacy/tally') {
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      const enabled = enabledSetting(await readCameraBody(req));
+      tallyLight.setEnabled(enabled);
+      return respond(res, 200, airGap.getPosture());
+    }
+    return respond(res, 404, { error: 'Privacy endpoint unavailable.' });
+  } catch (error) {
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    throw error;
+  }
 }
 
 async function handleClips(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -1739,6 +2076,7 @@ const mcpContext: SpatialMcpContext = {
       count: entries.length, verified: auditLog.verifyIntegrity(),
     };
   },
+  getSpatialQaContext: () => buildSpatialQaContext(),
 };
 
 const nodePath = /^\/api\/nodes\/([a-f0-9-]{36})(\/telemetry)?$/;
@@ -1895,12 +2233,16 @@ async function handleGuest(req: IncomingMessage, res: ServerResponse, url: URL) 
     return proxyLive(req, res, 'webrtc', { link, token });
   }
   const release = guestLinks.trackViewer(link.id);
+  const viewerId = randomUUID();
+  tallyLight.addViewer(viewerId, 'guest');
   const disconnect = () => {
     guestClients.delete(res);
+    tallyLight.removeViewer(viewerId);
     res.end();
   };
   res.once('close', () => {
     guestClients.delete(res);
+    tallyLight.removeViewer(viewerId);
     release.signal.removeEventListener('abort', disconnect);
     release();
     if (!Array.from(guestClients.values()).some((client) => client.link.id === link.id)) stopGuestMedia(link.id);
@@ -2020,6 +2362,9 @@ async function dispatchRemoteApi(req: RemoteApiRequest): Promise<RemoteApiRespon
   if (method === 'GET' && path === '/api/remote/status') {
     return { status: 200, body: await remoteTransport.getStatus() };
   }
+  if (method === 'GET' && path === '/api/privacy/posture') {
+    return { status: 200, body: airGap.getPosture() };
+  }
   if (method === 'POST' && path === '/api/pause') {
     session?.pause();
     cancelSoothing();
@@ -2116,6 +2461,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (/^\/api\/(?:nodes|packs|automations|mcp)(?:\/|$)/.test(url.pathname)) return handleSpatial(req, res, url);
   if (/^\/api\/clips(?:\/|$)/.test(url.pathname)) return handleClips(req, res, url);
   if (url.pathname.startsWith('/guest/') || url.pathname.startsWith('/api/guest/')) return handleGuest(req, res, url);
+  if (url.pathname.startsWith('/api/privacy/')) return handlePrivacy(req, res, url);
   if (url.pathname.startsWith('/api/nursery/') || url.pathname === '/api/guests' || url.pathname.startsWith('/api/guests/')) {
     return handleNursery(req, res, url);
   }
@@ -2194,10 +2540,15 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
         lastClientPingAt = Date.now();
       }
       res.write('retry: 1000\ndata: ' + initialJson + '\n\n');
+      airGap.recordLocal(Buffer.byteLength(initialJson));
+      const viewerId = randomUUID();
+      const viewerKind: ViewerKind = pairedRequests.has(req) ? 'mobile' : 'local';
+      tallyLight.addViewer(viewerId, viewerKind);
       recordAudit({ kind: 'viewer_connected', actor: 'Local viewer', cameraId: activeCameraId });
       clients.add(res);
       res.once('close', () => {
         clients.delete(res);
+        tallyLight.removeViewer(viewerId);
         if (!clients.size) lastPublishedJson = '';
       });
       return;
@@ -2207,6 +2558,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       res.writeHead(200, {
         'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'Content-Length': frame.length,
       });
+      if (req.method !== 'HEAD') airGap.recordLocal(frame.length);
       return res.end(req.method === 'HEAD' ? undefined : frame);
     }
     case '/media/staged-roll.mp4':
@@ -2242,6 +2594,7 @@ async function close() {
   shutdown.abort();
   clearInterval(heartbeat);
   unsubscribeSpatialEvents();
+  tallyLight.dispose();
   stopPlayback();
   for (const client of clients) client.end();
   for (const client of guestClients.keys()) client.end();
@@ -2249,7 +2602,13 @@ async function close() {
     server.close();
     server.closeAllConnections();
   }
-  await Promise.allSettled([recorderStopped, routerStopped, homeAssistant?.close(), remoteTransport.stop()]);
+  await Promise.allSettled([
+    recorderStopped,
+    routerStopped,
+    homeAssistant?.close(),
+    remoteTransport.stop(),
+    poseRuntime.dispose(),
+  ]);
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => { void close(); });
