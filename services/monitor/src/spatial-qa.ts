@@ -6,6 +6,7 @@ import type {
   SleepLogEntry,
   SpatialNodeSummary,
 } from '@cunea/shared';
+import type { CareDossierSummary, ParsedCareEvent } from './care-logger.ts';
 import { analyzeSleepCoach } from './sleep-coach.ts';
 
 export type SpatialQaIntent =
@@ -15,6 +16,7 @@ export type SpatialQaIntent =
   | 'privacy_checkins'
   | 'climate'
   | 'spatial_nodes'
+  | 'care_log'
   | 'general_summary';
 
 export interface SpatialQaContext {
@@ -25,6 +27,8 @@ export interface SpatialQaContext {
   auditEntries?: readonly AuditEntry[];
   climate?: NurseryClimate | null;
   nodes?: readonly SpatialNodeSummary[];
+  careEvents?: readonly ParsedCareEvent[];
+  careSummary?: CareDossierSummary | null;
   now?: number;
 }
 
@@ -45,7 +49,7 @@ export interface SpatialQaMcpResult {
 export const SPATIAL_QA_MCP_TOOL = {
   name: 'ask_nursery',
   description:
-    'Answer natural-language questions about local nursery sleep, nap windows, sound/roll events, room climate, parent check-ins, and spatial sensors without leaving the local device.',
+    'Answer natural-language questions about local nursery sleep, nap windows, feeds/diapers/medications, sound/roll events, room climate, parent check-ins, and spatial sensors without leaving the local device.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -140,6 +144,15 @@ function classifyIntent(normalized: string): SpatialQaIntent {
     )
   ) {
     return 'privacy_checkins';
+  }
+
+  // 2. Care log / feeds / diapers / medications
+  if (
+    /\b(?:feed\w*|fed\b|bottle\w*|formula|breast\s*milk|breastmilk|milk|nurs(?:e|ed|ing)|oz\b|ounces?|diaper\w*|nappy|wet|dirty|poop\w*|stool|blowout|meds?\b|medic(?:ine|ation)\w*|tylenol|acetaminophen|motrin|advil|ibuprofen|vitamin\s*d|gas\s+drops?|gripe\s+water|saline|amoxicillin|probiotic\w*|pepcid|famotidine|benadryl|dose\w*|dosed|care\s+log)\b/.test(
+      normalized,
+    )
+  ) {
+    return 'care_log';
   }
 
   // 2. Climate / temperature / humidity
@@ -646,6 +659,212 @@ function answerSpatialNodes(
   };
 }
 
+function formatElapsedAgo(iso: string, now: number): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const diffMinutes = Math.max(0, (now - ms) / MINUTE_MS);
+  if (diffMinutes < 1) return 'just now';
+  return `${formatDuration(diffMinutes)} ago`;
+}
+
+function answerCareLog(
+  question: string,
+  normalized: string,
+  context: SpatialQaContext,
+  now: number,
+): SpatialQaAnswer {
+  const windowMs = parseWindowMs(normalized, 48 * HOUR_MS);
+  const cutoff = now - windowMs;
+  const allCare = (context.careEvents ?? [])
+    .filter((entry) => {
+      const ms = Date.parse(entry.recordedAt);
+      return Number.isFinite(ms) && ms >= cutoff && ms <= now;
+    })
+    .sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt));
+
+  const askingMeds = /\b(?:meds?\b|medic(?:ine|ation)\w*|tylenol|acetaminophen|motrin|advil|ibuprofen|vitamin\s*d|gas\s+drops?|gripe\s+water|saline|amoxicillin|probiotic\w*|pepcid|famotidine|benadryl|dose\w*|dosed)\b/.test(
+    normalized,
+  );
+  const askingDiaper = /\b(?:diaper\w*|nappy|wet|dirty|poop\w*|stool|blowout)\b/.test(normalized);
+  const askingFeed = /\b(?:feed\w*|fed\b|bottle\w*|formula|breast\s*milk|breastmilk|milk|nurs(?:e|ed|ing)|oz\b|ounces?)\b/.test(
+    normalized,
+  );
+
+  const specificMedMatch = normalized.match(
+    /\b(tylenol|acetaminophen|motrin|advil|ibuprofen|vitamin\s*d3?|gas\s+drops?|gripe\s+water|saline|amoxicillin|probiotic\w*|pepcid|famotidine|benadryl)\b/,
+  );
+  const specificMed = specificMedMatch?.[1];
+
+  const highlights: string[] = [];
+
+  if (askingMeds) {
+    const meds = allCare.filter((entry) => entry.kind === 'meds');
+    const filteredMeds = specificMed
+      ? meds.filter((entry) =>
+        new RegExp(specificMed.replace(/\s+/g, '\\s+'), 'i').test(
+          `${entry.medName ?? ''} ${entry.summary} ${entry.rawText}`,
+        ))
+      : meds;
+
+    for (const entry of (filteredMeds.length > 0 ? filteredMeds : meds).slice(0, 5)) {
+      highlights.push(`${entry.summary} at ${formatUtcTime(entry.recordedAt)} (${formatElapsedAgo(entry.recordedAt, now)})`);
+    }
+
+    if (filteredMeds.length > 0) {
+      const latest = filteredMeds[0];
+      return {
+        question,
+        intent: 'care_log',
+        answer: `Last ${specificMed ? latest.medName ?? specificMed : 'medication'} was ${latest.summary} at ${formatUtcTime(latest.recordedAt)} (${formatElapsedAgo(latest.recordedAt, now)}). ${filteredMeds.length} matching dose${filteredMeds.length === 1 ? '' : 's'} logged.`,
+        highlights,
+        matchingClipIds: [],
+        generatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    if (context.careSummary?.lastMedsAt && !specificMed) {
+      return {
+        question,
+        intent: 'care_log',
+        answer: `Last medication was ${context.careSummary.lastMedSummary ?? 'logged'} at ${formatUtcTime(context.careSummary.lastMedsAt)} (${formatElapsedAgo(context.careSummary.lastMedsAt, now)}).`,
+        highlights,
+        matchingClipIds: [],
+        generatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    const otherNote = meds.length > 0
+      ? ` Most recent other medication was ${meds[0].summary} at ${formatUtcTime(meds[0].recordedAt)}.`
+      : '';
+    return {
+      question,
+      intent: 'care_log',
+      answer: `No ${specificMed ?? 'medication'} doses were logged for ${context.cameraName} in this window.${otherNote}`,
+      highlights,
+      matchingClipIds: [],
+      generatedAt: new Date(now).toISOString(),
+    };
+  }
+
+  if (askingDiaper) {
+    const diapers = allCare.filter((entry) => entry.kind === 'diaper');
+    let wetCount = 0;
+    let dirtyCount = 0;
+    for (const entry of diapers) {
+      if (entry.diaperKind === 'wet') wetCount++;
+      else if (entry.diaperKind === 'dirty') dirtyCount++;
+      else if (entry.diaperKind === 'both') {
+        wetCount++;
+        dirtyCount++;
+      }
+    }
+    for (const entry of diapers.slice(0, 5)) {
+      highlights.push(`${entry.summary} at ${formatUtcTime(entry.recordedAt)} (${formatElapsedAgo(entry.recordedAt, now)})`);
+    }
+
+    if (diapers.length > 0) {
+      const latest = diapers[0];
+      return {
+        question,
+        intent: 'care_log',
+        answer: `Last diaper change was ${latest.summary} at ${formatUtcTime(latest.recordedAt)} (${formatElapsedAgo(latest.recordedAt, now)}). Total logged: ${diapers.length} (${wetCount} wet, ${dirtyCount} dirty).`,
+        highlights,
+        matchingClipIds: [],
+        generatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    if (context.careSummary?.lastDiaperAt) {
+      return {
+        question,
+        intent: 'care_log',
+        answer: `Last diaper change was at ${formatUtcTime(context.careSummary.lastDiaperAt)} (${formatElapsedAgo(context.careSummary.lastDiaperAt, now)}). Total: ${context.careSummary.diaperCount} (${context.careSummary.wetDiapers} wet, ${context.careSummary.dirtyDiapers} dirty).`,
+        highlights,
+        matchingClipIds: [],
+        generatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    return {
+      question,
+      intent: 'care_log',
+      answer: `No diaper changes were logged for ${context.cameraName} in this window.`,
+      highlights,
+      matchingClipIds: [],
+      generatedAt: new Date(now).toISOString(),
+    };
+  }
+
+  if (askingFeed) {
+    const feeds = allCare.filter((entry) => entry.kind === 'feed');
+    let totalOz = 0;
+    let totalMin = 0;
+    for (const entry of feeds) {
+      if (entry.amountOz !== undefined) totalOz += entry.amountOz;
+      if (entry.durationMinutes !== undefined) totalMin += entry.durationMinutes;
+    }
+    for (const entry of feeds.slice(0, 5)) {
+      highlights.push(`${entry.summary} at ${formatUtcTime(entry.recordedAt)} (${formatElapsedAgo(entry.recordedAt, now)})`);
+    }
+
+    if (feeds.length > 0) {
+      const latest = feeds[0];
+      const volumeNote = totalOz > 0 ? ` (${Math.round(totalOz * 10) / 10} oz total)` : totalMin > 0 ? ` (${Math.round(totalMin)} min nursing total)` : '';
+      return {
+        question,
+        intent: 'care_log',
+        answer: `Last feed was ${latest.summary} at ${formatUtcTime(latest.recordedAt)} (${formatElapsedAgo(latest.recordedAt, now)}). ${feeds.length} feed${feeds.length === 1 ? '' : 's'} logged${volumeNote}.`,
+        highlights,
+        matchingClipIds: [],
+        generatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    if (context.careSummary?.lastFeedAt) {
+      return {
+        question,
+        intent: 'care_log',
+        answer: `Last feed was at ${formatUtcTime(context.careSummary.lastFeedAt)} (${formatElapsedAgo(context.careSummary.lastFeedAt, now)}). ${context.careSummary.feedCount} feed${context.careSummary.feedCount === 1 ? '' : 's'} logged.`,
+        highlights,
+        matchingClipIds: [],
+        generatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    return {
+      question,
+      intent: 'care_log',
+      answer: `No feeds were logged for ${context.cameraName} in this window.`,
+      highlights,
+      matchingClipIds: [],
+      generatedAt: new Date(now).toISOString(),
+    };
+  }
+
+  for (const entry of allCare.slice(0, 5)) {
+    highlights.push(`${entry.summary} at ${formatUtcTime(entry.recordedAt)} (${formatElapsedAgo(entry.recordedAt, now)})`);
+  }
+  if (allCare.length === 0) {
+    return {
+      question,
+      intent: 'care_log',
+      answer: `No care log entries were recorded for ${context.cameraName} in this window.`,
+      highlights,
+      matchingClipIds: [],
+      generatedAt: new Date(now).toISOString(),
+    };
+  }
+  const latest = allCare[0];
+  return {
+    question,
+    intent: 'care_log',
+    answer: `Logged ${allCare.length} care event${allCare.length === 1 ? '' : 's'} in ${context.cameraName}; most recent was ${latest.summary} at ${formatUtcTime(latest.recordedAt)} (${formatElapsedAgo(latest.recordedAt, now)}).`,
+    highlights,
+    matchingClipIds: [],
+    generatedAt: new Date(now).toISOString(),
+  };
+}
+
 function answerGeneralSummary(question: string, context: SpatialQaContext, now: number): SpatialQaAnswer {
   const coach = getSleepCoach(context, now);
   const clips = context.clips ?? [];
@@ -669,6 +888,12 @@ function answerGeneralSummary(question: string, context: SpatialQaContext, now: 
   }
   if (nodes.length > 0) {
     highlights.push(`Spatial nodes: ${onlineNodes}/${nodes.length} online`);
+  }
+  const latestCare = (context.careEvents ?? [])
+    .filter((entry) => Number.isFinite(Date.parse(entry.recordedAt)))
+    .sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt))[0];
+  if (latestCare) {
+    highlights.push(`Latest care log: ${latestCare.summary} (${formatUtcTime(latestCare.recordedAt)})`);
   }
 
   const recentClipIds = clips
@@ -712,6 +937,8 @@ export function answerNurseryQuestion(question: string, context: SpatialQaContex
       return answerClimate(safeQuestion, normalized, safeContext, now);
     case 'spatial_nodes':
       return answerSpatialNodes(safeQuestion, normalized, safeContext, now);
+    case 'care_log':
+      return answerCareLog(safeQuestion, normalized, safeContext, now);
     case 'general_summary':
       return answerGeneralSummary(safeQuestion, safeContext, now);
   }

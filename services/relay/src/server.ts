@@ -11,6 +11,14 @@ import {
   verifyChallenge,
 } from "./crypto-envelope.ts";
 import {
+  DeadManWatchdog,
+  validateDeadManWebhookUrl,
+  type DeadManRule,
+  type DeadManSchedule,
+  type DeadManTarget,
+  type DeadManWatchdogOptions,
+} from "./deadman.ts";
+import {
   parseIceServersJson,
   parsePeerToRelayMessage,
   RELAY_PROTOCOL_VERSION,
@@ -68,6 +76,15 @@ export interface RelayServerOptions {
   trustProxy?: boolean;
   /** Optional metadata-only hook invoked when an opaque E2EE envelope is forwarded. */
   onEnvelopeForwarded?: (meta: EnvelopeForwardMeta) => void;
+  /** Optional configuration for the relay's blind Dead-Man's Switch outage watchdog. */
+  deadman?: DeadManWatchdogOptions;
+  /** Optional evaluation interval in ms for the Dead-Man's Switch watchdog. */
+  deadmanIntervalMs?: number;
+  /**
+   * Optional Bearer admin token required for `/deadman/*` HTTP endpoints.
+   * When omitted, `/deadman/*` endpoints are restricted to loopback clients only.
+   */
+  adminToken?: string;
 }
 
 export interface RelayListenInfo {
@@ -79,6 +96,7 @@ export interface RelayListenInfo {
 
 export interface RelayServer {
   readonly httpServer: http.Server;
+  readonly deadman: DeadManWatchdog;
   listen(): Promise<RelayListenInfo>;
   close(): Promise<void>;
   getStats(): RelayStats;
@@ -134,6 +152,224 @@ const DEFAULT_INVITE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_INVITE_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_INVITES_PER_NODE = 64;
 const DEFAULT_MAX_CLIENTS_PER_NODE = 32;
+const DEFAULT_DEADMAN_INTERVAL_MS = 15_000;
+const MAX_DEADMAN_BODY_BYTES = 16 * 1024;
+const MAX_DEADMAN_TARGETS = 16;
+const MAX_DEADMAN_NODE_ID_LENGTH = 128;
+
+class HttpRequestError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+function isLoopbackAddress(ip: string | undefined): boolean {
+  if (!ip) {
+    return false;
+  }
+  const normalized = ip.trim().toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "::ffff:127.0.0.1";
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body, "utf8"),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const contentLengthHeader = req.headers["content-length"];
+  if (contentLengthHeader !== undefined) {
+    const rawLen = Array.isArray(contentLengthHeader) ? contentLengthHeader[0] : contentLengthHeader;
+    const declaredLen = Number(rawLen);
+    if (!Number.isInteger(declaredLen) || declaredLen < 0) {
+      return Promise.reject(new HttpRequestError(400, "invalid_body", "Invalid Content-Length header"));
+    }
+    if (declaredLen > maxBytes) {
+      req.pause();
+      return Promise.reject(
+        new HttpRequestError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes limit`),
+      );
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      reject(err);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        chunks.length = 0;
+        req.pause();
+        finishError(
+          new HttpRequestError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes limit`),
+        );
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      const raw = Buffer.concat(chunks, totalBytes).toString("utf8").trim();
+      if (!raw) {
+        reject(new HttpRequestError(400, "invalid_body", "Request body must be non-empty JSON"));
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new HttpRequestError(400, "invalid_json", "Request body is not valid JSON"));
+      }
+    };
+
+    const onError = (err: Error) => {
+      finishError(new HttpRequestError(400, "invalid_body", err.message || "Failed to read request body"));
+    };
+
+    const onAborted = () => {
+      finishError(new HttpRequestError(400, "request_aborted", "Request aborted before body completed"));
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+  });
+}
+
+function parseDeadManRuleInput(body: unknown): DeadManRule {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new HttpRequestError(400, "invalid_rule", "Dead-man rule body must be a JSON object");
+  }
+  const input = body as Record<string, unknown>;
+
+  if (typeof input.nodeId !== "string") {
+    throw new HttpRequestError(400, "invalid_rule", "nodeId must be a non-empty string");
+  }
+  const nodeId = input.nodeId.trim();
+  if (!nodeId || nodeId.length > MAX_DEADMAN_NODE_ID_LENGTH) {
+    throw new HttpRequestError(
+      400,
+      "invalid_rule",
+      `nodeId must be between 1 and ${MAX_DEADMAN_NODE_ID_LENGTH} characters`,
+    );
+  }
+
+  if (typeof input.graceSeconds !== "number" || !Number.isFinite(input.graceSeconds) || input.graceSeconds <= 0) {
+    throw new HttpRequestError(400, "invalid_rule", "graceSeconds must be a positive finite number");
+  }
+  if (
+    typeof input.cooldownSeconds !== "number" ||
+    !Number.isFinite(input.cooldownSeconds) ||
+    input.cooldownSeconds < 0
+  ) {
+    throw new HttpRequestError(400, "invalid_rule", "cooldownSeconds must be a non-negative finite number");
+  }
+
+  let schedule: DeadManSchedule = { alwaysActive: true };
+  if (input.schedule !== undefined) {
+    if (!input.schedule || typeof input.schedule !== "object" || Array.isArray(input.schedule)) {
+      throw new HttpRequestError(400, "invalid_rule", "schedule must be an object");
+    }
+    const rawSchedule = input.schedule as Record<string, unknown>;
+    schedule = {
+      ...(rawSchedule.alwaysActive !== undefined ? { alwaysActive: Boolean(rawSchedule.alwaysActive) } : {}),
+      ...(rawSchedule.startHour !== undefined ? { startHour: rawSchedule.startHour as number } : {}),
+      ...(rawSchedule.endHour !== undefined ? { endHour: rawSchedule.endHour as number } : {}),
+      ...(rawSchedule.timezoneOffsetMinutes !== undefined
+        ? { timezoneOffsetMinutes: rawSchedule.timezoneOffsetMinutes as number }
+        : {}),
+    };
+  }
+
+  if (input.enabled !== undefined && typeof input.enabled !== "boolean") {
+    throw new HttpRequestError(400, "invalid_rule", "enabled must be a boolean");
+  }
+  const enabled = input.enabled === undefined ? true : input.enabled;
+
+  if (!Array.isArray(input.targets)) {
+    throw new HttpRequestError(400, "invalid_rule", "targets must be an array");
+  }
+  if (input.targets.length > MAX_DEADMAN_TARGETS) {
+    throw new HttpRequestError(400, "invalid_rule", `targets cannot exceed ${MAX_DEADMAN_TARGETS} entries`);
+  }
+
+  const targets: DeadManTarget[] = input.targets.map((rawTarget) => {
+    if (!rawTarget || typeof rawTarget !== "object" || Array.isArray(rawTarget)) {
+      throw new HttpRequestError(400, "invalid_rule", "Each target must be an object");
+    }
+    const target = rawTarget as Record<string, unknown>;
+    if (target.kind === "webhook") {
+      if (typeof target.url !== "string") {
+        throw new HttpRequestError(400, "invalid_rule", "Webhook target requires a url string");
+      }
+      const validatedUrl = validateDeadManWebhookUrl(target.url);
+      return { kind: "webhook", url: validatedUrl };
+    }
+    if (target.kind === "pushover") {
+      if (typeof target.appToken !== "string" || typeof target.userKey !== "string") {
+        throw new HttpRequestError(400, "invalid_rule", "Pushover target requires appToken and userKey strings");
+      }
+      let validatedUrl: string | undefined;
+      if (target.url !== undefined) {
+        if (typeof target.url !== "string") {
+          throw new HttpRequestError(400, "invalid_rule", "Pushover target url must be a string when provided");
+        }
+        validatedUrl = validateDeadManWebhookUrl(target.url);
+      }
+      return {
+        kind: "pushover",
+        ...(validatedUrl !== undefined ? { url: validatedUrl } : {}),
+        appToken: target.appToken,
+        userKey: target.userKey,
+      };
+    }
+    throw new HttpRequestError(400, "invalid_rule", `Unsupported target kind: ${String(target.kind)}`);
+  });
+
+  return {
+    nodeId,
+    graceSeconds: input.graceSeconds,
+    cooldownSeconds: input.cooldownSeconds,
+    schedule,
+    targets,
+    enabled,
+  };
+}
 
 function extractClientIp(req: IncomingMessage, trustProxy: boolean): string {
   if (trustProxy) {
@@ -182,6 +418,9 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
   const maxClientsPerNode = options.maxClientsPerNode ?? DEFAULT_MAX_CLIENTS_PER_NODE;
   const trustProxy = options.trustProxy ?? false;
   const onEnvelopeForwarded = options.onEnvelopeForwarded;
+  const deadman = new DeadManWatchdog(options.deadman);
+  const deadmanIntervalMs = options.deadmanIntervalMs ?? DEFAULT_DEADMAN_INTERVAL_MS;
+  const adminToken = options.adminToken?.trim() || null;
 
   const startedAtMs = Date.now();
   const connections = new Set<ConnectionState>();
@@ -214,8 +453,12 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
   }
 
   function cleanupNodeSession(node: NodeSession, reason: string): void {
-    if (nodes.get(node.nodeId) === node) {
+    const wasActive = nodes.get(node.nodeId) === node;
+    if (wasActive) {
       nodes.delete(node.nodeId);
+      if (reason !== "node_replaced") {
+        deadman.recordOffline(node.nodeId);
+      }
     }
     for (const client of node.clients.values()) {
       sendRelayMessage(client.conn.ws, {
@@ -326,6 +569,7 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
       clients: new Map(),
     };
     nodes.set(msg.nodeId, nodeSession);
+    deadman.recordOnline(msg.nodeId);
 
     sendRelayMessage(conn.ws, {
       type: "registered",
@@ -602,6 +846,9 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
     }
 
     const msg = parsed.message;
+    if (conn.role === "node" && conn.nodeId && nodes.get(conn.nodeId)?.conn === conn) {
+      deadman.recordHeartbeat(conn.nodeId);
+    }
     switch (msg.type) {
       case "register_node":
         handleRegisterNode(conn, msg);
@@ -627,25 +874,125 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
     }
   }
 
-  const httpServer = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+  function authorizeDeadManRequest(req: IncomingMessage, res: ServerResponse): boolean {
+    if (adminToken !== null) {
+      const authHeader = req.headers.authorization;
+      if (typeof authHeader !== "string" || !authHeader.toLowerCase().startsWith("bearer ")) {
+        sendJson(res, 401, { error: "unauthorized", message: "Valid Bearer admin token required" });
+        return false;
+      }
+      const providedToken = authHeader.slice(7).trim();
+      if (!providedToken || !timingSafeEqualStrings(providedToken, adminToken)) {
+        sendJson(res, 401, { error: "unauthorized", message: "Valid Bearer admin token required" });
+        return false;
+      }
+      return true;
+    }
+
+    const remoteAddr = req.socket.remoteAddress;
+    const clientIp = extractClientIp(req, trustProxy);
+    if (!isLoopbackAddress(remoteAddr) || !isLoopbackAddress(clientIp)) {
+      sendJson(res, 403, {
+        error: "forbidden",
+        message: "Dead-man admin endpoints are restricted to loopback unless adminToken is configured",
+      });
+      return false;
+    }
+    return true;
+  }
+
+  async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const urlPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (req.method === "GET" && urlPath === "/health") {
-      const body = JSON.stringify(getStats());
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Content-Length": Buffer.byteLength(body, "utf8"),
-      });
-      res.end(body);
+      sendJson(res, 200, getStats());
       return;
     }
 
-    const notFoundBody = JSON.stringify({ error: "not_found" });
-    res.writeHead(404, {
-      "Content-Type": "application/json; charset=utf-8",
-      "Content-Length": Buffer.byteLength(notFoundBody, "utf8"),
+    if (req.method === "GET" && urlPath === "/deadman/status") {
+      if (!authorizeDeadManRequest(req, res)) {
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        states: deadman.listStates(),
+      });
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/deadman/rules") {
+      if (!authorizeDeadManRequest(req, res)) {
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, MAX_DEADMAN_BODY_BYTES);
+        const rule = parseDeadManRuleInput(body);
+        deadman.configureRule(rule);
+        const configured = deadman.getRule(rule.nodeId);
+        const state = deadman.getState(rule.nodeId);
+        sendJson(res, 200, {
+          ok: true,
+          nodeId: configured?.nodeId ?? rule.nodeId,
+          enabled: configured?.enabled ?? rule.enabled,
+          graceSeconds: configured?.graceSeconds ?? rule.graceSeconds,
+          cooldownSeconds: configured?.cooldownSeconds ?? rule.cooldownSeconds,
+          schedule: configured?.schedule ?? rule.schedule,
+          targetCount: configured?.targets.length ?? rule.targets.length,
+          state: state ?? null,
+        });
+      } catch (err: unknown) {
+        if (err instanceof HttpRequestError) {
+          sendJson(
+            res,
+            err.statusCode,
+            { error: err.code, message: err.message },
+            err.statusCode === 413 ? { Connection: "close" } : undefined,
+          );
+          return;
+        }
+        const message = err instanceof Error ? err.message : "Invalid dead-man rule";
+        sendJson(res, 400, { error: "invalid_rule", message });
+      }
+      return;
+    }
+
+    if (req.method === "DELETE" && urlPath.startsWith("/deadman/rules/")) {
+      if (!authorizeDeadManRequest(req, res)) {
+        return;
+      }
+      const rawNodeId = urlPath.slice("/deadman/rules/".length);
+      if (!rawNodeId || rawNodeId.includes("/")) {
+        sendJson(res, 400, { error: "invalid_node_id", message: "Invalid nodeId path parameter" });
+        return;
+      }
+      let nodeId: string;
+      try {
+        nodeId = decodeURIComponent(rawNodeId).trim();
+      } catch {
+        sendJson(res, 400, { error: "invalid_node_id", message: "Malformed URL-encoded nodeId" });
+        return;
+      }
+      if (!nodeId || nodeId.length > MAX_DEADMAN_NODE_ID_LENGTH) {
+        sendJson(res, 400, { error: "invalid_node_id", message: "nodeId must be a non-empty string" });
+        return;
+      }
+      const removed = deadman.removeRule(nodeId);
+      if (!removed) {
+        sendJson(res, 404, { ok: false, error: "not_found", nodeId, removed: false });
+        return;
+      }
+      sendJson(res, 200, { ok: true, nodeId, removed: true });
+      return;
+    }
+
+    sendJson(res, 404, { error: "not_found" });
+  }
+
+  const httpServer = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+    void handleHttpRequest(req, res).catch(() => {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: "internal_error" });
+      }
     });
-    res.end(notFoundBody);
   });
 
   httpServer.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -699,6 +1046,18 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
       handleIncomingMessage(conn, data, isBinary);
     });
 
+    ws.on("ping", () => {
+      if (conn.role === "node" && conn.nodeId && nodes.get(conn.nodeId)?.conn === conn) {
+        deadman.recordHeartbeat(conn.nodeId);
+      }
+    });
+
+    ws.on("pong", () => {
+      if (conn.role === "node" && conn.nodeId && nodes.get(conn.nodeId)?.conn === conn) {
+        deadman.recordHeartbeat(conn.nodeId);
+      }
+    });
+
     ws.on("close", (_code: number, reason: string) => {
       cleanupConnection(conn, reason || "disconnected");
     });
@@ -734,6 +1093,7 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
 
   return {
     httpServer,
+    deadman,
     getStats,
     listen(): Promise<RelayListenInfo> {
       return new Promise((resolve, reject) => {
@@ -743,6 +1103,7 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
         };
         const onListening = () => {
           httpServer.off("error", onError);
+          deadman.start(deadmanIntervalMs);
           const addr = httpServer.address() as AddressInfo;
           const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
           const urlHost = boundHost.includes(":") ? `[${boundHost}]` : boundHost;
@@ -759,6 +1120,7 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
       });
     },
     close(): Promise<void> {
+      deadman.stop();
       clearInterval(heartbeatTimer);
       for (const conn of [...connections]) {
         if (conn.authTimer !== null) {
@@ -807,6 +1169,8 @@ async function runCli(): Promise<void> {
   const maxMessagesPerWindow = parsePositiveIntEnv("RELAY_MAX_MESSAGES_PER_WINDOW", DEFAULT_MAX_MESSAGES_PER_WINDOW);
   const rateLimitWindowMs = parsePositiveIntEnv("RELAY_RATE_LIMIT_WINDOW_MS", DEFAULT_RATE_LIMIT_WINDOW_MS);
   const trustProxy = process.env.RELAY_TRUST_PROXY === "1" || process.env.RELAY_TRUST_PROXY === "true";
+  const deadmanIntervalMs = parsePositiveIntEnv("RELAY_DEADMAN_INTERVAL_MS", DEFAULT_DEADMAN_INTERVAL_MS);
+  const adminToken = process.env.RELAY_ADMIN_TOKEN?.trim() || undefined;
 
   const relay = createRelayServer({
     host,
@@ -818,6 +1182,8 @@ async function runCli(): Promise<void> {
     maxMessagesPerWindow,
     rateLimitWindowMs,
     trustProxy,
+    deadmanIntervalMs,
+    adminToken,
   });
 
   const info = await relay.listen();

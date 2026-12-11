@@ -1,5 +1,6 @@
 import { UNKNOWN_POSITION } from '@cunea/shared';
 import type { BreathingReading } from '@cunea/shared';
+import type { CareDossierSummary } from './care-logger.ts';
 import type { EventClipRecord } from './ring-buffer.ts';
 import { analyzeSleepCoach } from './sleep-coach.ts';
 import type { SleepCoachReport } from './sleep-coach.ts';
@@ -28,6 +29,7 @@ export interface PediatricDossierInput {
   climate?: DossierClimateReading | readonly DossierClimateReading[];
   breathing?: DossierBreathingReading | readonly DossierBreathingReading[];
   notes?: string | readonly string[];
+  careSummary?: CareDossierSummary;
 }
 
 interface MeasurementSummary {
@@ -61,6 +63,7 @@ export interface PediatricDossier {
   };
   timeline: SymptomEvent[];
   attachedClips: Pick<DossierClip, 'id' | 'durationSeconds'>[];
+  careSummary?: CareDossierSummary;
   html: string;
 }
 
@@ -103,8 +106,64 @@ const breathingStates: Record<BreathingReading['state'], string> = {
   paused_or_uncertain: 'Signal paused or uncertain',
 };
 
+function sanitizeCareSummary(summary: CareDossierSummary | undefined): CareDossierSummary | undefined {
+  if (!summary || typeof summary !== 'object') return undefined;
+  const num = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+  const iso = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
+    ? new Date(Date.parse(value)).toISOString()
+    : null;
+  return {
+    windowHours: num(summary.windowHours),
+    generatedAt: iso(summary.generatedAt) ?? new Date().toISOString(),
+    totalEntries: Math.floor(num(summary.totalEntries)),
+    feedCount: Math.floor(num(summary.feedCount)),
+    totalOz: num(summary.totalOz),
+    totalMl: num(summary.totalMl),
+    totalNursingMinutes: num(summary.totalNursingMinutes),
+    diaperCount: Math.floor(num(summary.diaperCount)),
+    wetDiapers: Math.floor(num(summary.wetDiapers)),
+    dirtyDiapers: Math.floor(num(summary.dirtyDiapers)),
+    bothDiapers: Math.floor(num(summary.bothDiapers)),
+    medCount: Math.floor(num(summary.medCount)),
+    noteCount: Math.floor(num(summary.noteCount)),
+    lastFeedAt: iso(summary.lastFeedAt),
+    lastDiaperAt: iso(summary.lastDiaperAt),
+    lastMedsAt: iso(summary.lastMedsAt),
+    lastMedSummary: typeof summary.lastMedSummary === 'string' && summary.lastMedSummary.trim()
+      ? summary.lastMedSummary.trim().slice(0, 240)
+      : null,
+  };
+}
+
+function renderCareSummarySection(careSummary: CareDossierSummary | undefined): string {
+  if (!careSummary) return '';
+  const feedParts = [`${careSummary.feedCount} feed${careSummary.feedCount === 1 ? '' : 's'}`];
+  if (careSummary.totalOz > 0) feedParts.push(`${careSummary.totalOz} oz (${careSummary.totalMl} ml)`);
+  if (careSummary.totalNursingMinutes > 0) feedParts.push(`${careSummary.totalNursingMinutes} min nursing`);
+  if (careSummary.lastFeedAt) feedParts.push(`last at ${timestampLabel(careSummary.lastFeedAt)}`);
+
+  const diaperParts = [
+    `${careSummary.diaperCount} diaper${careSummary.diaperCount === 1 ? '' : 's'}`,
+    `${careSummary.wetDiapers} wet`,
+    `${careSummary.dirtyDiapers} dirty`,
+  ];
+  if (careSummary.lastDiaperAt) diaperParts.push(`last at ${timestampLabel(careSummary.lastDiaperAt)}`);
+
+  const medParts = [`${careSummary.medCount} dose${careSummary.medCount === 1 ? '' : 's'}`];
+  if (careSummary.lastMedSummary) medParts.push(careSummary.lastMedSummary);
+  if (careSummary.lastMedsAt) medParts.push(`last at ${timestampLabel(careSummary.lastMedsAt)}`);
+
+  return `<section><h2>Care log</h2>
+<p><strong>Feeds</strong> ${escapeHtml(feedParts.join(' · '))}</p>
+<p><strong>Diapers</strong> ${escapeHtml(diaperParts.join(' · '))}</p>
+<p><strong>Medications</strong> ${escapeHtml(medParts.join(' · '))}</p></section>`;
+}
+
 function render(report: Omit<PediatricDossier, 'html'>, start: number, notes: readonly string[]): string {
-  const { cameraName, generatedAt, summary, timeline, attachedClips, sleepHighlights, climateSummary, breathingSummary } = report;
+  const {
+    cameraName, generatedAt, summary, timeline, attachedClips, sleepHighlights, climateSummary, breathingSummary,
+    careSummary,
+  } = report;
   const rows = timeline.map(({ timestamp, label }) =>
     `<tr><td>${escapeHtml(timestampLabel(timestamp))}</td><td>${escapeHtml(label)}</td></tr>`).join('\n');
   const clips = attachedClips.map(({ id, durationSeconds }) =>
@@ -156,6 +215,7 @@ ${breathingSummary.breathsPerMinute ? `<p>${escapeHtml(statsText(breathingSummar
 <section><h2>Symptom timeline</h2>
 ${rows ? `<table><thead><tr><th scope="col">Time</th><th scope="col">Observation</th></tr></thead><tbody>${rows}</tbody></table>`
     : '<p>No symptom events in this period.</p>'}</section>
+${renderCareSummarySection(careSummary)}
 <section><h2>Local clips</h2>${clips ? `<ul>${clips}</ul>` : '<p>No clips attached.</p>'}</section>
 ${notes.length ? `<section><h2>Caregiver notes</h2>${notes.map((note) => `<p class="note">${escapeHtml(note)}</p>`).join('')}</section>` : ''}
 </main></body>
@@ -243,10 +303,12 @@ export function buildPediatricDossier(input: PediatricDossierInput): PediatricDo
     if (session.kind === 'nap') sleepHighlights.napCount++;
     sleepHighlights.longestStretchMinutes = Math.max(sleepHighlights.longestStretchMinutes, minutes);
   }
+  const careSummary = sanitizeCareSummary(input.careSummary);
   const summary = `${symptomCounts.coughOrGag} possible cough or gag events · ${symptomCounts.cryAlerts} crying or loud-sound alerts · ${symptomCounts.rollAlerts} roll alerts · ${symptomCounts.wakeUps} possible wake-ups`;
-  const report = {
+  const report: Omit<PediatricDossier, 'html'> = {
     generatedAt, windowHours, cameraName, summary, symptomCounts, sleepHighlights, climateSummary,
     breathingSummary, timeline, attachedClips,
+    ...(careSummary !== undefined && { careSummary }),
   };
   return { ...report, html: render(report, start, arrayOf(input.notes)) };
 }

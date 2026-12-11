@@ -57,7 +57,7 @@ import { handleMcpJsonRpc } from './mcp-server.ts';
 import type { SpatialMcpContext } from './mcp-server.ts';
 import { createVisionDetector, MlxVlmDetector } from './vision-providers.ts';
 import type { VisionProviderKind } from './vision-providers.ts';
-import { HomeAssistantBridge } from './ha-bridge.ts';
+import { HomeAssistantBridge, MinimalMqttClient } from './ha-bridge.ts';
 import { createRemoteTransportManager } from './remote-transport.ts';
 import type { RemoteApiRequest, RemoteApiResponse, TransportConfigPatch } from './remote-transport.ts';
 import { buildSoothingCurtain, NoiseMaskingShield } from './sound-curtain.ts';
@@ -69,6 +69,23 @@ import { AirGapTracker, TallyLightController } from './privacy-telemetry.ts';
 import type { ViewerKind } from './privacy-telemetry.ts';
 import { ApplePoseRuntime, CenterStageTracker, PosePhysicsTracker } from './pose-engine.ts';
 import type { PoseObservation } from './pose-engine.ts';
+import { FamilyFrameStore, MAX_FAMILY_FRAME_MEDIA_BYTES } from './family-frame.ts';
+import type { FamilyMediaKind } from './family-frame.ts';
+import { NightShiftCoordinator } from './night-shift.ts';
+import type { NightShiftConfig } from './night-shift.ts';
+import { CareLogStore } from './care-logger.ts';
+import type { StructuredCareInput } from './care-logger.ts';
+import { analyzeSleepRecipe } from './sleep-recipe.ts';
+import type { SoundHistoryEntry } from './sleep-recipe.ts';
+import { SmartZoneEngine } from './smart-zones.ts';
+import type { SmartZoneInput } from './smart-zones.ts';
+import { MotionHeatmapTracker, SleepStageEstimator } from './motion-heatmap.ts';
+import { SmartDirector } from './smart-director.ts';
+import type { CameraActivitySignal } from './smart-director.ts';
+import { CustomSoundLearner } from './sound-learner.ts';
+import type { SoundPcmInput } from './sound-learner.ts';
+import { CircadianAutopilot } from './circadian-autopilot.ts';
+import type { AutopilotAction, AutopilotInputs, CircadianConfig } from './circadian-autopilot.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixture = resolve(root, 'fixtures/staged-roll.mp4');
@@ -78,11 +95,48 @@ const pins = await CameraCertPins.open();
 const cameras = await CameraRegistry.open(resolve(homedir(), '.cunea', 'cameras.json'), pins);
 const photos = new SnapshotStore();
 const nurseryDirectory = resolve(homedir(), '.cunea');
-const [nurseryConfigs, sleepLog, whatsapp] = await Promise.all([
+const [nurseryConfigs, sleepLog, whatsapp, careLog] = await Promise.all([
   NurseryConfigStore.open(resolve(nurseryDirectory, 'nursery-config.json')),
   SleepLog.open(resolve(nurseryDirectory, 'sleep-log.jsonl')),
   WhatsAppStore.open(resolve(nurseryDirectory, 'whatsapp.json')),
+  CareLogStore.open({ dataDir: nurseryDirectory }),
 ]);
+const familyFrames = new FamilyFrameStore({ dataDir: nurseryDirectory });
+const smartZones = new SmartZoneEngine({ dataDir: nurseryDirectory });
+const smartDirector = new SmartDirector();
+const heatmaps = new Map<string, MotionHeatmapTracker>();
+const sleepStageEstimators = new Map<string, SleepStageEstimator>();
+const cameraMotionEnergy = new Map<string, number>();
+const cameraLastAlertAt = new Map<string, number>();
+const lastPoseCenter = new Map<string, { x: number; y: number }>();
+const soundHistory: SoundHistoryEntry[] = [];
+const customSoundMeta = new Map<string, { action?: string; alertMessage?: string; cooldownSeconds?: number }>();
+const DEFAULT_TRACKER_KEY = '__default__';
+function trackerKeyFor(cameraId?: string) {
+  return cameraId ?? activeCameraId ?? cameras.selectedId ?? DEFAULT_TRACKER_KEY;
+}
+function heatmapFor(cameraId?: string): MotionHeatmapTracker {
+  const key = trackerKeyFor(cameraId);
+  let tracker = heatmaps.get(key);
+  if (!tracker) {
+    tracker = new MotionHeatmapTracker();
+    heatmaps.set(key, tracker);
+  }
+  return tracker;
+}
+function sleepStageFor(cameraId?: string): SleepStageEstimator {
+  const key = trackerKeyFor(cameraId);
+  let estimator = sleepStageEstimators.get(key);
+  if (!estimator) {
+    estimator = new SleepStageEstimator();
+    sleepStageEstimators.set(key, estimator);
+  }
+  return estimator;
+}
+function recordSoundHistory(sound: string, nowMs = Date.now()) {
+  soundHistory.push({ timestamp: new Date(nowMs).toISOString(), sound });
+  if (soundHistory.length > 500) soundHistory.splice(0, soundHistory.length - 500);
+}
 const guestLinks = GuestLinkStore.open(resolve(nurseryDirectory, 'guest-links.json'), {
   onRevoke: stopGuestMedia,
 });
@@ -123,6 +177,7 @@ const noiseShield = new NoiseMaskingShield({
   onTriggerShield: (event) => {
     const { pcm: _pcm, audio, ...meta } = event;
     lastShieldTrigger = meta;
+    recordSoundHistory(event.kind);
     const active = router;
     if (!active?.running || session?.snapshot().status !== 'online' || talkNegotiations || Date.now() < soothingUntil) {
       return;
@@ -196,6 +251,134 @@ const go2rtcPorts = {
   webrtc: integer('GO2RTC_WEBRTC_PORT', 8555, 1024, 65535),
 };
 const alerts = createAlertDispatcherFromEnv(process.env, 'http://127.0.0.1:' + port);
+const nightShift = new NightShiftCoordinator({
+  dataDir: nurseryDirectory,
+  onNotify: (caregiver, alert, isEscalation) => {
+    const prefix = isEscalation ? 'Escalated to backup caregiver' : 'Night-shift alert for';
+    const detail = `${prefix} ${caregiver.name}: ${alert.message}`;
+    void alerts.dispatch({
+      id: alert.alertId,
+      kind: 'sound',
+      title: isEscalation ? 'Night-Shift Escalation' : 'Night-Shift Alert',
+      message: detail,
+      source: 'model',
+      detectedAt: new Date().toISOString(),
+    }).catch(() => undefined);
+    session?.addNurseryEvent({
+      id: randomUUID(),
+      kind: 'rule',
+      message: detail,
+      source: 'model',
+      detectedAt: new Date().toISOString(),
+      frameMs: 0,
+      elapsedMs: 0,
+    });
+    publish();
+  },
+});
+const soundLearner = new CustomSoundLearner({
+  dataDir: nurseryDirectory,
+  onMatch: (match) => {
+    const meta = customSoundMeta.get(match.profileId);
+    const detectedAt = match.matchedAt;
+    const id = randomUUID();
+    const message = meta?.alertMessage?.trim()
+      || `Custom sound detected: ${match.name} (${Math.round(match.similarity * 100)}% match)`;
+    session?.addNurseryEvent({ id, kind: 'rule', message, source: 'model', detectedAt, frameMs: 0, elapsedMs: 0 });
+    if (activeCameraId) {
+      cameraLastAlertAt.set(activeCameraId, Date.now());
+      recordSleep(activeCameraId, 'sound_alert', { timestamp: detectedAt, detail: match.name });
+      spatialEvents.emit({
+        id,
+        kind: 'custom_sound',
+        nodeId: activeCameraId,
+        room: cameras.profile(activeCameraId)?.name ?? 'Nursery',
+        dataTier: 'semantic_only',
+        summary: message,
+        payload: { profileId: match.profileId, name: match.name, similarity: match.similarity },
+        recordedAt: detectedAt,
+      });
+    }
+    publish();
+  },
+});
+let autopilotMqtt: MinimalMqttClient | undefined;
+const pendingAutopilotMqtt: Array<{ topic: string; payload: string }> = [];
+function publishAutopilotMqtt(topic: string, payload: string) {
+  const brokerUrl = process.env.MQTT_BROKER_URL;
+  if (!brokerUrl) return;
+  if (!autopilotMqtt) {
+    const topicPrefix = process.env.MQTT_TOPIC_PREFIX ?? 'monitor/nursery-monitor';
+    try {
+      autopilotMqtt = new MinimalMqttClient({
+        brokerUrl,
+        username: process.env.MQTT_USERNAME,
+        password: process.env.MQTT_PASSWORD,
+        availabilityTopic: `${topicPrefix}/autopilot/availability`,
+      });
+      autopilotMqtt.on('error', () => undefined);
+      autopilotMqtt.on('connect', () => {
+        while (pendingAutopilotMqtt.length > 0) {
+          const next = pendingAutopilotMqtt.shift()!;
+          try { autopilotMqtt?.publish(next.topic, next.payload); } catch { /* ignore invalid topic */ }
+        }
+      });
+      autopilotMqtt.connect();
+    } catch {
+      return;
+    }
+  }
+  try {
+    if (!autopilotMqtt.publish(topic, payload)) {
+      pendingAutopilotMqtt.push({ topic, payload });
+      if (pendingAutopilotMqtt.length > 50) pendingAutopilotMqtt.shift();
+    }
+  } catch {
+    // Non-fatal if MQTT topic validation rejects a custom topic.
+  }
+}
+function forwardAutopilotAction(action: AutopilotAction) {
+  const topicPrefix = process.env.MQTT_TOPIC_PREFIX ?? 'monitor/nursery-monitor';
+  const topic = typeof action.payload.topic === 'string' && action.payload.topic.trim()
+    ? action.payload.topic.trim()
+    : `${topicPrefix}/autopilot/${action.device}`;
+  publishAutopilotMqtt(topic, JSON.stringify({
+    id: action.id,
+    device: action.device,
+    command: action.command,
+    ...action.payload,
+    reason: action.reason,
+    issuedAt: action.issuedAt,
+  }));
+  if (action.device === 'sound_curtain') {
+    const kind = typeof action.payload.kind === 'string' ? action.payload.kind : 'brown';
+    if (action.command === 'on') {
+      recordSoundHistory(kind);
+      if (activeCameraId && isCurtainSound(kind)) {
+        void playCameraSound(activeCameraId, kind, 60, true).catch(() => undefined);
+      }
+    } else if (action.command === 'off') {
+      recordSoundHistory('silence');
+      if (activeCameraId) {
+        void playCameraSound(activeCameraId, 'stop', 1, true).catch(() => undefined);
+      }
+    }
+  }
+  spatialEvents.emit({
+    id: action.id,
+    kind: 'autopilot_' + action.device,
+    nodeId: activeCameraId ?? 'monitor',
+    room: (activeCameraId && cameras.profile(activeCameraId)?.name) ?? 'Nursery',
+    dataTier: 'semantic_only',
+    summary: action.reason,
+    payload: { device: action.device, command: action.command, ...action.payload },
+    recordedAt: action.issuedAt,
+  });
+}
+const autopilot = new CircadianAutopilot({
+  dataDir: nurseryDirectory,
+  onAction: forwardAutopilotAction,
+});
 const remoteTransport = createRemoteTransportManager({
   dataDir: nurseryDirectory,
   port,
@@ -436,7 +619,93 @@ function shieldStatus() {
   };
 }
 
-function handlePoseFrame(jpeg: Buffer, signal: AbortSignal) {
+function processPoseObservation(cameraId: string | undefined, observation: PoseObservation) {
+  lastPoseObservation = observation;
+  const physics = posePhysics.update(observation);
+  centerStage.update(observation, observation.timestampMs);
+
+  if (observation.adultPresent) {
+    nightShift.onAdultEnteredRoom(observation.timestampMs);
+  }
+
+  const key = trackerKeyFor(cameraId);
+  let motionEnergy = 0;
+  if (observation.bbox) {
+    heatmapFor(cameraId).recordBBox(observation.bbox, 1, observation.timestampMs);
+    const center = {
+      x: observation.bbox.x + observation.bbox.width * 0.5,
+      y: observation.bbox.y + observation.bbox.height * 0.5,
+    };
+    const prev = lastPoseCenter.get(key);
+    lastPoseCenter.set(key, center);
+    const displacement = prev ? Math.hypot(center.x - prev.x, center.y - prev.y) : 0;
+    const velocityEnergy = Math.min(1, physics.rollVelocityDegPerSec / 60);
+    motionEnergy = Math.min(1, Math.max(displacement * 4, velocityEnergy));
+    cameraMotionEnergy.set(key, motionEnergy);
+
+    if (cameraId) {
+      const zoneAlerts = smartZones.evaluatePoint(cameraId, center, {
+        isAdult: observation.adultPresent,
+        nowMs: observation.timestampMs,
+      });
+      for (const zoneAlert of zoneAlerts) {
+        if (zoneAlert.autoPauseAlerts) {
+          const pauseMin = nurseryConfigs.get(cameraId).parentAutoPause.pauseMinutes || 15;
+          nursery?.pauseAlerts(pauseMin);
+          nightShift.onAdultEnteredRoom(observation.timestampMs);
+          continue;
+        }
+        if ((zoneAlert.event === 'exited_keep_in' || zoneAlert.event === 'entered_keep_out') && !nursery?.alertsPaused) {
+          cameraLastAlertAt.set(cameraId, observation.timestampMs);
+          spatialEvents.emit({
+            id: zoneAlert.id,
+            kind: zoneAlert.event,
+            nodeId: cameraId,
+            room: cameras.profile(cameraId)?.name ?? 'Nursery',
+            dataTier: 'semantic_only',
+            summary: zoneAlert.message,
+            payload: { zoneId: zoneAlert.zoneId, zoneName: zoneAlert.zoneName },
+            recordedAt: zoneAlert.recordedAt,
+          });
+          session?.addNurseryEvent({
+            id: zoneAlert.id,
+            kind: 'rule',
+            message: zoneAlert.message,
+            source: 'model',
+            detectedAt: zoneAlert.recordedAt,
+            frameMs: 0,
+            elapsedMs: 0,
+          });
+          void alerts.dispatch({
+            id: zoneAlert.id,
+            kind: 'roll',
+            title: 'Smart Zone Alert',
+            message: zoneAlert.message,
+            source: 'model',
+            detectedAt: zoneAlert.recordedAt,
+          }).catch(() => undefined);
+          nightShift.dispatchAlert({
+            alertId: zoneAlert.id,
+            kind: zoneAlert.event,
+            message: zoneAlert.message,
+            nowMs: observation.timestampMs,
+          });
+        }
+      }
+    }
+  } else {
+    cameraMotionEnergy.set(key, 0);
+  }
+
+  sleepStageFor(cameraId).addSample({
+    timestampMs: observation.timestampMs,
+    motionEnergy,
+    breathingBpm: nursery?.breathing?.breathsPerMinute ?? null,
+    soundDb: activeAudio?.level.db,
+  });
+}
+
+function handlePoseFrame(jpeg: Buffer, signal: AbortSignal, cameraId?: string) {
   if (!poseEnabled || poseInFlight || signal.aborted) return;
   const now = Date.now();
   if (now - lastPoseFrameAt < 500) return;
@@ -445,9 +714,7 @@ function handlePoseFrame(jpeg: Buffer, signal: AbortSignal) {
   void poseRuntime.detect(jpeg, now).then((observation) => {
     if (!poseEnabled || signal.aborted) return;
     if (observation) {
-      lastPoseObservation = observation;
-      posePhysics.update(observation);
-      centerStage.update(observation, observation.timestampMs);
+      processPoseObservation(cameraId ?? activeCameraId, observation);
       publish();
     }
   }).catch(() => undefined).finally(() => {
@@ -468,6 +735,9 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
     config: nurseryConfig, model: baseModelDetector, sampleMs, publish, rtspUrl: input.url,
     onGesture: (event, signal) => handleGesture(id, input.url, event, signal),
     onEvent: (event) => {
+      if (event.kind === 'checkin') {
+        nightShift.onAdultEnteredRoom();
+      }
       recordSleep(id, event.kind === 'rule' ? 'custom_rule' : 'parent_checkin',
         { timestamp: event.detectedAt, detail: event.message });
       session?.addNurseryEvent(event);
@@ -487,14 +757,16 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
     ...(id && monitoring && {
       onLiveFrame: (frame, signal) => {
         monitoring.frame(frame, signal);
-        handlePoseFrame(frame.jpeg, signal);
+        handlePoseFrame(frame.jpeg, signal, id);
       },
       onPositionChange: (position) => recordSleepPosition(id, position),
       alertsPaused: () => monitoring.alertsPaused,
     }),
     onRollEvent: (event) => {
       void alerts.dispatchRollEvent(event).catch(() => undefined);
+      nightShift.dispatchAlert({ alertId: event.id, kind: 'roll', message: event.message });
       if (id) {
+        cameraLastAlertAt.set(id, Date.now());
         recordSleep(id, 'roll_alert', { timestamp: event.detectedAt, detail: event.message });
         recordSpatialAlert(id, 'roll', event);
       }
@@ -503,7 +775,9 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
     onAudioLevel: trackSoothingAudio,
     onSoundAlert: (event) => {
       void alerts.dispatchSoundAlert(event).catch(() => undefined);
+      nightShift.dispatchAlert({ alertId: event.id, kind: 'sound', message: event.message });
       if (id) {
+        cameraLastAlertAt.set(id, Date.now());
         recordSleep(id, 'sound_alert', { timestamp: event.detectedAt, db: event.db, detail: event.classification?.kind });
         recordSpatialAlert(id, 'sound', event);
         const { autoSoothe } = nurseryConfigs.get(id);
@@ -975,6 +1249,7 @@ async function playCameraSound(id: string | undefined, selection: SoothingSelect
   }
   if (selection === 'stop') {
     cancelSoothing();
+    recordSoundHistory('silence');
     await active.setSoothingAudio();
     return;
   }
@@ -1014,6 +1289,7 @@ async function playCameraSound(id: string | undefined, selection: SoothingSelect
       await playSoothingAudio(sound, send, duration);
     }
     if (!current()) return;
+    recordSoundHistory(sound);
     soothingUntil = Date.now() + duration * 1_000;
     if (automatic) autoSootheAfter = soothingUntil + 30_000;
     if (!isCurtainSound(sound)) {
@@ -1491,6 +1767,7 @@ const nurseryRoutes: Record<string, readonly string[]> = {
   '/api/nursery/config': ['GET', 'POST'],
   '/api/nursery/sleep': ['GET'],
   '/api/nursery/sleep-coach': ['GET'],
+  '/api/nursery/sleep-recipe': ['GET'],
   '/api/nursery/dossier': ['GET'],
   '/api/nursery/climate': ['GET', 'POST'],
   '/api/nursery/audit': ['GET'],
@@ -1507,9 +1784,115 @@ const nurseryRoutes: Record<string, readonly string[]> = {
   '/api/nursery/morning-reel/video': ['GET', 'HEAD'],
   '/api/nursery/ask': ['POST'],
   '/api/nursery/pose': ['GET', 'POST'],
+  '/api/nursery/shift': ['GET', 'POST'],
+  '/api/nursery/shift/ack': ['POST'],
+  '/api/nursery/shift/escalate': ['POST'],
+  '/api/nursery/care': ['GET', 'POST'],
+  '/api/nursery/zones': ['GET', 'POST'],
+  '/api/nursery/heatmap': ['GET'],
+  '/api/nursery/heatmap/reset': ['POST'],
+  '/api/nursery/sleep-stage': ['GET'],
+  '/api/nursery/sounds': ['GET', 'POST'],
+  '/api/nursery/autopilot': ['GET', 'POST'],
   '/api/guests': ['GET', 'POST'],
   '/api/guests/revoke': ['POST'],
 };
+
+const MAX_FRAME_SEND_BODY = Math.ceil(MAX_FAMILY_FRAME_MEDIA_BYTES / 3) * 4 + 16 * 1024;
+const MAX_SOUND_TRAIN_BODY = 4 * 1024 * 1024;
+const AUTOPILOT_CONFIG_KEYS = new Set<keyof CircadianConfig>([
+  'enabled', 'bedtimeHour', 'wakeHour', 'targetTempMinF', 'targetTempMaxF',
+  'targetHumidityMinPct', 'targetHumidityMaxPct', 'deviceCooldownSeconds',
+  'lightTopic', 'fanTopic', 'humidifierTopic',
+]);
+
+function decodeSoundSamples(rawSamples: unknown, encoding?: unknown): SoundPcmInput[] {
+  if (!Array.isArray(rawSamples) || rawSamples.length === 0 || rawSamples.length > 20) {
+    throw new ThinginoError(400, 'Provide between 1 and 20 audio samples.');
+  }
+  const normalizedEncoding = typeof encoding === 'string' ? encoding.trim().toLowerCase() : undefined;
+  const forceFloat32 = normalizedEncoding === 'f32le' || normalizedEncoding === 'float32';
+  const decoded: SoundPcmInput[] = [];
+
+  for (const item of rawSamples) {
+    if (typeof item === 'string') {
+      const cleaned = item.trim();
+      if (!cleaned || cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+        throw new ThinginoError(400, 'Each base64 audio sample must be valid base64 PCM.');
+      }
+      const buf = Buffer.from(cleaned, 'base64');
+      if (buf.length < 2) {
+        throw new ThinginoError(400, 'Each audio sample must contain PCM audio data.');
+      }
+      if (forceFloat32) {
+        const count = Math.floor(buf.length / 4);
+        const pcm = new Int16Array(count);
+        for (let i = 0; i < count; i++) {
+          const sample = buf.readFloatLE(i * 4);
+          const clamped = Number.isFinite(sample) ? Math.max(-1, Math.min(1, sample)) : 0;
+          pcm[i] = Math.round(clamped * 32767);
+        }
+        decoded.push(pcm);
+      } else {
+        decoded.push(buf);
+      }
+    } else if (Array.isArray(item)) {
+      if (item.length === 0 || item.length > 512_000) {
+        throw new ThinginoError(400, 'Each numeric audio sample array must be non-empty.');
+      }
+      let maxAbs = 0;
+      for (const value of item) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          throw new ThinginoError(400, 'Audio samples must contain only finite numbers.');
+        }
+        const abs = Math.abs(value);
+        if (abs > maxAbs) maxAbs = abs;
+      }
+      const isNormalizedFloat = forceFloat32 || (maxAbs > 0 && maxAbs <= 1.0001);
+      const pcm = new Int16Array(item.length);
+      for (let i = 0; i < item.length; i++) {
+        const value = item[i] as number;
+        pcm[i] = isNormalizedFloat
+          ? Math.round(Math.max(-1, Math.min(1, value)) * 32767)
+          : Math.round(Math.max(-32768, Math.min(32767, value)));
+      }
+      decoded.push(pcm);
+    } else {
+      throw new ThinginoError(400, 'Each audio sample must be a numeric array or base64 PCM string.');
+    }
+  }
+
+  return decoded;
+}
+
+function buildDirectorSignals(nowMs = Date.now()): CameraActivitySignal[] {
+  const list = cameras.list();
+  const signals: CameraActivitySignal[] = list.map((cam) => {
+    const isActive = cam.id === activeCameraId;
+    const online = isActive && session?.snapshot().status === 'online';
+    return {
+      cameraId: cam.id,
+      online,
+      motionLevel: cameraMotionEnergy.get(cam.id) ?? 0,
+      audioDb: isActive && activeAudio ? activeAudio.level.db : -60,
+      hasAlert: nowMs - (cameraLastAlertAt.get(cam.id) ?? -Infinity) < 30_000,
+      hasPose: isActive && Boolean(lastPoseObservation?.bbox),
+      updatedAtMs: nowMs,
+    };
+  });
+  if (activeCameraId && !signals.some((signal) => signal.cameraId === activeCameraId)) {
+    signals.push({
+      cameraId: activeCameraId,
+      online: session?.snapshot().status === 'online',
+      motionLevel: cameraMotionEnergy.get(activeCameraId) ?? 0,
+      audioDb: activeAudio ? activeAudio.level.db : -60,
+      hasAlert: nowMs - (cameraLastAlertAt.get(activeCameraId) ?? -Infinity) < 30_000,
+      hasPose: Boolean(lastPoseObservation?.bbox),
+      updatedAtMs: nowMs,
+    });
+  }
+  return signals;
+}
 
 async function readOptionalJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   if (req.headers['content-length'] === '0' ||
@@ -1526,9 +1909,11 @@ async function readOptionalJsonBody(req: IncomingMessage): Promise<Record<string
 async function buildSpatialQaContext(requestedCameraId?: string): Promise<SpatialQaContext> {
   const cameraId = requestedCameraId ?? activeCameraId ?? cameras.selectedId;
   const camera = cameraId ? cameras.profile(cameraId) : undefined;
-  const [sleepEntries, clips] = await Promise.all([
+  const [sleepEntries, clips, careEvents, careSummary] = await Promise.all([
     cameraId ? sleepLog.read(cameraId) : Promise.resolve([]),
     cameraId ? clipStore.list(cameraId) : clipStore.list(),
+    careLog.recent(48, 200),
+    careLog.summarizeForDossier(48),
   ]);
   const now = Date.now();
   return {
@@ -1539,6 +1924,8 @@ async function buildSpatialQaContext(requestedCameraId?: string): Promise<Spatia
     auditEntries: auditLog.recent(200),
     climate: !cameraId || climateCameraId === cameraId || climateCameraId === undefined ? climate.latest() : null,
     nodes: nodes.listNodes(),
+    careEvents,
+    careSummary,
     now,
   };
 }
@@ -1581,13 +1968,18 @@ async function handleDossier(res: ServerResponse, url: URL) {
     throw new ThinginoError(400, 'Choose a dossier window up to 14 days.');
   }
   if (format !== 'html' && format !== 'json') throw new ThinginoError(400, 'Choose HTML or JSON.');
-  const [sleepEntries, clips] = await Promise.all([sleepLog.read(camera.id), clipStore.list(camera.id)]);
+  const [sleepEntries, clips, careSummary] = await Promise.all([
+    sleepLog.read(camera.id),
+    clipStore.list(camera.id),
+    careLog.summarizeForDossier(windowHours),
+  ]);
   const now = Date.now();
   const dossier = buildPediatricDossier({
     cameraName: camera.name, windowHours, generatedAt: now, sleepEntries, clips,
     sleepCoach: coachReport(sleepEntries, now, undefined, Math.max(7, windowHours / 24)),
     climate: climateCameraId === camera.id ? climate.latest() ?? undefined : undefined,
     breathing: activeCameraId === camera.id ? nursery?.breathing : undefined,
+    careSummary,
   });
   res.setHeader('Cache-Control', 'no-store');
   if (format === 'html') {
@@ -1673,7 +2065,12 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
     return respond(res, 403, { error: 'Open nursery settings from the local viewer.' });
   }
   const clipId = /^\/api\/nursery\/voice-clips\/([a-f0-9-]{8,64})$/.exec(url.pathname)?.[1];
-  const methods = clipId ? ['DELETE'] : Object.hasOwn(nurseryRoutes, url.pathname) ? nurseryRoutes[url.pathname] : undefined;
+  const careEntryId = /^\/api\/nursery\/care\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname)?.[1];
+  const zoneId = /^\/api\/nursery\/zones\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname)?.[1];
+  const soundId = /^\/api\/nursery\/sounds\/([a-zA-Z0-9_-]{1,64})$/.exec(url.pathname)?.[1];
+  const methods = (clipId || careEntryId || zoneId || soundId)
+    ? ['DELETE']
+    : Object.hasOwn(nurseryRoutes, url.pathname) ? nurseryRoutes[url.pathname] : undefined;
   if (!methods) return respond(res, 404, { error: 'Nursery endpoint unavailable.' });
   if (!methods.includes(req.method ?? '')) {
     res.setHeader('Allow', methods.join(', '));
@@ -1686,6 +2083,19 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
       recordAudit({ kind: 'voice_clip_deleted', actor, detail: clipId, cameraId: activeCameraId });
       await publishVoiceBank();
       return respond(res, 200, { deleted: true });
+    }
+    if (careEntryId) {
+      if (!await careLog.deleteEntry(careEntryId)) return respond(res, 404, { error: 'Care log entry not found.' });
+      return respond(res, 200, { deleted: true, id: careEntryId });
+    }
+    if (zoneId) {
+      if (!smartZones.deleteZone(zoneId)) return respond(res, 404, { error: 'Smart zone not found.' });
+      return respond(res, 200, { deleted: true, id: zoneId });
+    }
+    if (soundId) {
+      if (!soundLearner.deleteProfile(soundId)) return respond(res, 404, { error: 'Sound profile not found.' });
+      customSoundMeta.delete(soundId);
+      return respond(res, 200, { deleted: true, id: soundId });
     }
     switch (url.pathname) {
       case '/api/nursery/safe-sleep':
@@ -1736,6 +2146,27 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
       }
       case '/api/nursery/sleep-coach':
         return await handleSleepCoach(res, url);
+      case '/api/nursery/sleep-recipe': {
+        const requested = url.searchParams.get('cameraId') ?? url.searchParams.get('id');
+        if (requested && !cameras.profile(requested)) throw new ThinginoError(404, 'Choose a saved camera.');
+        const cameraId = requested ?? activeCameraId ?? cameras.selectedId;
+        const daysParam = url.searchParams.get('days');
+        const days = daysParam === null ? 30 : Number(daysParam);
+        if (!Number.isFinite(days) || days <= 0 || days > 90) {
+          throw new ThinginoError(400, 'Choose a sleep recipe window between 1 and 90 days.');
+        }
+        const now = Date.now();
+        const cutoff = now - days * 24 * 3_600_000;
+        const allEntries = cameraId ? await sleepLog.read(cameraId) : [];
+        const sleepEntries = allEntries.filter(({ timestamp }) => Date.parse(timestamp) >= cutoff);
+        const coach = analyzeSleepCoach(sleepEntries, { now });
+        return respond(res, 200, analyzeSleepRecipe({
+          sleepEntries,
+          sessions: coach.sessions,
+          soundHistory,
+          now,
+        }));
+      }
       case '/api/nursery/dossier':
         return await handleDossier(res, url);
       case '/api/nursery/climate': {
@@ -1910,6 +2341,236 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
         publish();
         return respond(res, 200, poseStatus());
       }
+      case '/api/nursery/shift': {
+        if (!write) return respond(res, 200, nightShift.getState());
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter night-shift settings.');
+        }
+        nightShift.updateConfig(body as Partial<NightShiftConfig>);
+        publish();
+        return respond(res, 200, nightShift.getState());
+      }
+      case '/api/nursery/shift/ack': {
+        const body = await readOptionalJsonBody(req);
+        const alertId = typeof body.alertId === 'string' && body.alertId.trim() ? body.alertId.trim() : 'all';
+        const caregiver = typeof body.caregiver === 'string' && body.caregiver.trim() ? body.caregiver.trim() : 'parent';
+        const reason = typeof body.reason === 'string' ? body.reason : undefined;
+        const acknowledged = nightShift.acknowledge(alertId, caregiver, reason);
+        publish();
+        return respond(res, 200, { acknowledged, state: nightShift.getState() });
+      }
+      case '/api/nursery/shift/escalate': {
+        const body = await readOptionalJsonBody(req);
+        const alertId = typeof body.alertId === 'string' && body.alertId.trim() ? body.alertId.trim() : randomUUID();
+        const kind = typeof body.kind === 'string' && body.kind.trim()
+          ? body.kind.trim()
+          : (typeof body.source === 'string' && body.source.trim() ? body.source.trim() : 'caregiver_escalation');
+        const message = typeof body.message === 'string' && body.message.trim()
+          ? body.message.trim()
+          : (typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'Caregiver shift escalation requested.');
+        const escalation = nightShift.dispatchAlert({ alertId, kind, message });
+        const detectedAt = new Date().toISOString();
+        if (!escalation) {
+          void alerts.dispatch({
+            id: alertId,
+            kind: 'sound',
+            title: 'Caregiver Escalation',
+            message,
+            source: 'model',
+            detectedAt,
+          }).catch(() => undefined);
+          session?.addNurseryEvent({
+            id: randomUUID(),
+            kind: 'rule',
+            message,
+            source: 'model',
+            detectedAt,
+            frameMs: 0,
+            elapsedMs: 0,
+          });
+        }
+        spatialEvents.emit({
+          id: alertId,
+          kind: 'shift_escalation',
+          nodeId: activeCameraId ?? 'monitor',
+          room: (activeCameraId && cameras.profile(activeCameraId)?.name) ?? 'Nursery',
+          dataTier: 'semantic_only',
+          summary: message,
+          payload: { alertId, kind },
+          recordedAt: detectedAt,
+        });
+        publish();
+        return respond(res, 200, {
+          escalated: true,
+          alertId,
+          kind,
+          message,
+          escalation,
+          state: nightShift.getState(),
+        });
+      }
+      case '/api/nursery/care': {
+        if (!write) {
+          const hours = Number(url.searchParams.get('hours') ?? 48);
+          const limit = Number(url.searchParams.get('limit') ?? 100);
+          if (!Number.isFinite(hours) || hours <= 0 || hours > 720) {
+            throw new ThinginoError(400, 'Choose a care log window between 1 and 720 hours.');
+          }
+          if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+            throw new ThinginoError(400, 'Choose a care log limit between 1 and 1000.');
+          }
+          const [entries, summary] = await Promise.all([
+            careLog.recent(hours, limit),
+            careLog.summarizeForDossier(hours),
+          ]);
+          return respond(res, 200, { entries, summary });
+        }
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter a care log entry.');
+        }
+        const payload = body as Record<string, unknown>;
+        if (typeof payload.text === 'string' && payload.text.trim()) {
+          const recordedBy = typeof payload.recordedBy === 'string' && payload.recordedBy.trim()
+            ? payload.recordedBy.trim()
+            : (typeof payload.source === 'string' && payload.source.trim() ? payload.source.trim() : actor);
+          const recordedAt = typeof payload.recordedAt === 'string' ? payload.recordedAt : undefined;
+          const entry = await careLog.logFromText(payload.text, {
+            recordedBy,
+            ...(recordedAt !== undefined && { recordedAt }),
+          });
+          return respond(res, 201, { entry });
+        }
+        const entry = await careLog.logStructured(payload as unknown as StructuredCareInput);
+        return respond(res, 201, { entry });
+      }
+      case '/api/nursery/zones': {
+        if (!write) {
+          const cameraId = url.searchParams.get('cameraId') ?? undefined;
+          return respond(res, 200, { zones: smartZones.listZones(cameraId) });
+        }
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter smart zone settings.');
+        }
+        const raw = body as Record<string, unknown>;
+        const cameraId = typeof raw.cameraId === 'string' && raw.cameraId.trim()
+          ? raw.cameraId.trim()
+          : (activeCameraId ?? cameras.selectedId ?? 'default');
+        const zone = smartZones.upsertZone({
+          ...(typeof raw.id === 'string' ? { id: raw.id } : {}),
+          cameraId,
+          name: raw.name as string,
+          kind: raw.kind as SmartZoneInput['kind'],
+          points: raw.points as SmartZoneInput['points'],
+          enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
+          cooldownSeconds: typeof raw.cooldownSeconds === 'number' ? raw.cooldownSeconds : 30,
+        });
+        return respond(res, 201, { zone });
+      }
+      case '/api/nursery/heatmap': {
+        const cameraId = url.searchParams.get('cameraId') ?? undefined;
+        return respond(res, 200, {
+          heatmap: heatmapFor(cameraId).getSnapshot(),
+          sleepStage: sleepStageFor(cameraId).estimate(),
+        });
+      }
+      case '/api/nursery/heatmap/reset': {
+        const body = await readOptionalJsonBody(req);
+        const cameraId = typeof body.cameraId === 'string'
+          ? body.cameraId
+          : (url.searchParams.get('cameraId') ?? undefined);
+        const tracker = heatmapFor(cameraId);
+        tracker.reset();
+        return respond(res, 200, { reset: true, heatmap: tracker.getSnapshot() });
+      }
+      case '/api/nursery/sleep-stage': {
+        const cameraId = url.searchParams.get('cameraId') ?? undefined;
+        return respond(res, 200, sleepStageFor(cameraId).estimate());
+      }
+      case '/api/nursery/sounds': {
+        if (!write) return respond(res, 200, { profiles: soundLearner.listProfiles() });
+        const body = await readCameraBody(req, MAX_SOUND_TRAIN_BODY);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter a custom sound profile to train.');
+        }
+        const raw = body as Record<string, unknown>;
+        const decoded = decodeSoundSamples(raw.samples, raw.encoding);
+        const profile = soundLearner.trainSound(raw.name as string, decoded, {
+          ...(typeof raw.id === 'string' ? { id: raw.id } : {}),
+          ...(typeof raw.sampleRate === 'number' ? { sampleRate: raw.sampleRate } : {}),
+          ...(typeof raw.threshold === 'number' ? { threshold: raw.threshold } : {}),
+        });
+        const meta: { action?: string; alertMessage?: string; cooldownSeconds?: number } = {};
+        if (typeof raw.action === 'string' && raw.action.trim()) meta.action = raw.action.trim();
+        if (typeof raw.alertMessage === 'string' && raw.alertMessage.trim()) meta.alertMessage = raw.alertMessage.trim();
+        if (typeof raw.cooldownSeconds === 'number' && Number.isFinite(raw.cooldownSeconds) && raw.cooldownSeconds >= 0) {
+          meta.cooldownSeconds = raw.cooldownSeconds;
+        }
+        if (Object.keys(meta).length > 0) customSoundMeta.set(profile.id, meta);
+        return respond(res, 201, { profile });
+      }
+      case '/api/nursery/autopilot': {
+        if (!write) {
+          return respond(res, 200, {
+            config: autopilot.getConfig(),
+            phase: autopilot.getPhase(),
+            deviceState: autopilot.getDeviceState(),
+            recentActions: autopilot.getRecentActions(),
+          });
+        }
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter circadian autopilot settings.');
+        }
+        const raw = body as Record<string, unknown>;
+        const patch: Partial<CircadianConfig> = {};
+        let hasPatch = false;
+        for (const key of AUTOPILOT_CONFIG_KEYS) {
+          if (Object.hasOwn(raw, key)) {
+            (patch as Record<string, unknown>)[key] = raw[key];
+            hasPatch = true;
+          }
+        }
+        if (hasPatch) autopilot.updateConfig(patch);
+
+        let evaluation: ReturnType<CircadianAutopilot['evaluate']> | undefined;
+        if (raw.evaluate === true) {
+          const latestClimate = climate.latest();
+          const sourceInputs = raw.inputs && typeof raw.inputs === 'object' && !Array.isArray(raw.inputs)
+            ? (raw.inputs as Record<string, unknown>)
+            : raw;
+          const evalInputs: AutopilotInputs = {
+            ...(typeof sourceInputs.nowMs === 'number' && { nowMs: sourceInputs.nowMs }),
+            ...(typeof sourceInputs.isSleeping === 'boolean' && { isSleeping: sourceInputs.isSleeping }),
+            ...(typeof sourceInputs.justWokeUp === 'boolean' && { justWokeUp: sourceInputs.justWokeUp }),
+            ...(typeof sourceInputs.tempF === 'number'
+              ? { tempF: sourceInputs.tempF }
+              : latestClimate?.tempF !== undefined && !latestClimate.stale
+                ? { tempF: latestClimate.tempF }
+                : {}),
+            ...(typeof sourceInputs.humidityPct === 'number'
+              ? { humidityPct: sourceInputs.humidityPct }
+              : latestClimate?.humidityPct !== undefined && !latestClimate.stale
+                ? { humidityPct: latestClimate.humidityPct }
+                : {}),
+            ...(typeof sourceInputs.ambientDb === 'number'
+              ? { ambientDb: sourceInputs.ambientDb }
+              : activeAudio
+                ? { ambientDb: activeAudio.level.db }
+                : {}),
+          };
+          evaluation = autopilot.evaluate(evalInputs);
+        }
+        return respond(res, 200, {
+          config: autopilot.getConfig(),
+          phase: autopilot.getPhase(),
+          deviceState: autopilot.getDeviceState(),
+          recentActions: autopilot.getRecentActions(),
+          ...(evaluation !== undefined && { evaluation }),
+        });
+      }
       case '/api/guests': {
         if (!write) return respond(res, 200, { links: guestLinks.list() });
         const body = await readCameraBody(req);
@@ -1933,6 +2594,233 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
     if ((error as NodeJS.ErrnoException).code) throw error;
     return respond(res, 400, { error: error instanceof Error ? error.message : 'Check the nursery settings.' });
   }
+}
+
+async function handleFrames(req: IncomingMessage, res: ServerResponse, url: URL) {
+  privateResponse(res);
+  const write = req.method === 'POST' || req.method === 'DELETE';
+  if (!sameOrigin(req) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Manage family frames from the local viewer.' });
+  }
+  const { pathname } = url;
+  const { method } = req;
+  try {
+    if (pathname === '/api/frames') {
+      if (method === 'GET') {
+        return respond(res, 200, {
+          frames: familyFrames.listFrames(),
+          sharedItems: familyFrames.listSharedItems(),
+        });
+      }
+      if (method === 'POST') {
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter family frame pairing details.');
+        }
+        const { label, x25519PublicKey, autoSyncDaily } = body as Record<string, unknown>;
+        const frame = familyFrames.pairFrame({
+          label: label as string,
+          x25519PublicKey: x25519PublicKey as string,
+          ...(typeof autoSyncDaily === 'boolean' && { autoSyncDaily }),
+        });
+        return respond(res, 201, { frame });
+      }
+      res.setHeader('Allow', 'GET, POST');
+      return respond(res, 405, { error: 'Method unavailable.' });
+    }
+    if (pathname === '/api/frames/send') {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      const body = await readCameraBody(req, MAX_FRAME_SEND_BODY);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ThinginoError(400, 'Enter frame delivery details.');
+      }
+      const payload = body as Record<string, unknown>;
+      let bytes: Buffer | undefined;
+      if (payload.dataBase64 !== undefined) {
+        if (typeof payload.dataBase64 !== 'string' || !payload.dataBase64.trim() ||
+            payload.dataBase64.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(payload.dataBase64)) {
+          throw new ThinginoError(400, 'Provide valid base64 media data.');
+        }
+        bytes = Buffer.from(payload.dataBase64, 'base64');
+        if (bytes.length === 0) throw new ThinginoError(400, 'Media data must not be empty.');
+      } else {
+        bytes = currentCameraPhoto();
+        if (!bytes) {
+          const savedPhotos = await photos.list().catch(() => []);
+          const latest = savedPhotos[0];
+          if (latest) {
+            const stored = await photos.read(latest.id).catch(() => null);
+            if (stored) bytes = stored.jpeg;
+          }
+        }
+        if (!bytes) {
+          throw new ThinginoError(400, 'Provide dataBase64 or wait for a local camera snapshot.');
+        }
+      }
+      const actor = pairedRequests.has(req) ? 'Paired viewer' : 'Local viewer';
+      const itemId = typeof payload.itemId === 'string' && payload.itemId.trim() ? payload.itemId.trim() : randomUUID();
+      const kind = (payload.kind ?? 'photo') as FamilyMediaKind;
+      const caption = typeof payload.caption === 'string' ? payload.caption : '';
+      const mimeType = typeof payload.mimeType === 'string' && payload.mimeType.trim()
+        ? payload.mimeType.trim()
+        : 'image/jpeg';
+      const approvedBy = typeof payload.approvedBy === 'string' && payload.approvedBy.trim()
+        ? payload.approvedBy.trim()
+        : actor;
+      const targetFrameIds = payload.targetFrameIds as readonly string[] | undefined;
+      const deliveries = familyFrames.sealMediaForFrames({
+        itemId,
+        kind,
+        caption,
+        mimeType,
+        bytes,
+        ...(targetFrameIds !== undefined && { targetFrameIds }),
+        approvedBy,
+      });
+      return respond(res, 200, { deliveries });
+    }
+    const itemMatch = /^\/api\/frames\/([A-Za-z0-9_-]{1,128})(\/autosync)?$/.exec(pathname);
+    if (itemMatch) {
+      const [, frameId, autosync] = itemMatch;
+      if (autosync) {
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST');
+          return respond(res, 405, { error: 'Method unavailable.' });
+        }
+        const enabled = enabledSetting(await readCameraBody(req));
+        try {
+          const frame = familyFrames.setAutoSync(frameId, enabled);
+          return respond(res, 200, { frame });
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith('Family frame not found')) {
+            return respond(res, 404, { error: error.message });
+          }
+          throw error;
+        }
+      }
+      if (method !== 'DELETE') {
+        res.setHeader('Allow', 'DELETE');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      if (!familyFrames.revokeFrame(frameId)) return respond(res, 404, { error: 'Family frame not found.' });
+      return respond(res, 200, { revoked: true, id: frameId });
+    }
+    return respond(res, 404, { error: 'Family frame endpoint unavailable.' });
+  } catch (error) {
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    if ((error as NodeJS.ErrnoException).code) throw error;
+    return respond(res, 400, { error: error instanceof Error ? error.message : 'Check the family frame request.' });
+  }
+}
+
+async function handleDirector(req: IncomingMessage, res: ServerResponse, url: URL) {
+  privateResponse(res);
+  const write = req.method === 'POST';
+  if (!sameOrigin(req) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Manage Smart Director from the local viewer.' });
+  }
+  const { pathname } = url;
+  const { method } = req;
+  try {
+    if (pathname === '/api/director') {
+      if (method === 'GET') {
+        return respond(res, 200, {
+          decision: smartDirector.evaluate(buildDirectorSignals()),
+          enabled: smartDirector.isEnabled(),
+          pinnedCameraId: smartDirector.getPinnedCameraId(),
+        });
+      }
+      if (method === 'POST') {
+        const body = await readCameraBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ThinginoError(400, 'Enter Smart Director settings.');
+        }
+        const raw = body as Record<string, unknown>;
+        if (Object.hasOwn(raw, 'enabled')) {
+          if (typeof raw.enabled !== 'boolean') throw new ThinginoError(400, 'enabled must be a boolean.');
+          smartDirector.setEnabled(raw.enabled);
+        }
+        if (Object.hasOwn(raw, 'pinnedCameraId')) {
+          if (raw.pinnedCameraId !== null && typeof raw.pinnedCameraId !== 'string') {
+            throw new ThinginoError(400, 'pinnedCameraId must be a string or null.');
+          }
+          smartDirector.pinCamera(raw.pinnedCameraId);
+        }
+        return respond(res, 200, {
+          decision: smartDirector.evaluate(buildDirectorSignals()),
+          enabled: smartDirector.isEnabled(),
+          pinnedCameraId: smartDirector.getPinnedCameraId(),
+        });
+      }
+      res.setHeader('Allow', 'GET, POST');
+      return respond(res, 405, { error: 'Method unavailable.' });
+    }
+    if (pathname === '/api/director/sync-capture') {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      const body = await readOptionalJsonBody(req);
+      let targetCameraIds: string[];
+      if (body.cameraIds !== undefined) {
+        if (!Array.isArray(body.cameraIds) || !body.cameraIds.every((id) => typeof id === 'string')) {
+          throw new ThinginoError(400, 'cameraIds must be an array of camera IDs.');
+        }
+        targetCameraIds = body.cameraIds;
+      } else if (activeCameraId && session?.snapshot().status === 'online') {
+        targetCameraIds = [activeCameraId];
+      } else {
+        targetCameraIds = cameras.list().map((cam) => cam.id);
+      }
+      const result = await smartDirector.triggerSynchronizedCapture(
+        targetCameraIds,
+        async (cameraId, eventId) => {
+          if (cameraId !== activeCameraId || !recorder || !router?.running || session?.snapshot().status !== 'online') {
+            throw new Error(`Camera "${cameraId}" does not have an active ring buffer.`);
+          }
+          const clip = await recorder.captureEvent({
+            store: clipStore,
+            cameraId,
+            reason: 'manual',
+            label: `Sync capture (${eventId.slice(0, 8)})`,
+            postRollMs: 0,
+          });
+          await refreshClips();
+          return { clipId: clip.id };
+        },
+      );
+      return respond(res, 200, result);
+    }
+    return respond(res, 404, { error: 'Smart Director endpoint unavailable.' });
+  } catch (error) {
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    if ((error as NodeJS.ErrnoException).code) throw error;
+    return respond(res, 400, { error: error instanceof Error ? error.message : 'Check Smart Director settings.' });
+  }
+}
+
+function isHardwareCompanionRoute(method: string, pathname: string): boolean {
+  if (method === 'GET') {
+    return pathname === '/api/snapshot' || pathname === '/api/privacy/posture';
+  }
+  if (method === 'POST') {
+    return pathname === '/api/nursery/pause' ||
+      pathname === '/api/nursery/care' ||
+      pathname === '/api/nursery/shift/escalate' ||
+      pathname === '/api/camera/soothe';
+  }
+  return false;
+}
+
+function verifyPairedNodeBearer(authorization: string | undefined) {
+  if (!/^Bearer [A-Za-z0-9_-]{43}$/i.test(authorization ?? '')) return null;
+  for (const node of nodes.listNodes()) {
+    if (nodes.verifyNode(node.id, authorization)) return node;
+  }
+  return null;
 }
 
 function privateResponse(res: ServerResponse) {
@@ -2441,15 +3329,21 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     (req.method === 'DELETE' && nodePath.test(url.pathname));
   if (localSpatialAdmin && !loopback) return respond(res, 403, { error: 'Open spatial administration on localhost.' });
   // Protect every route at the entry point, including guest media and static requests.
+  const hardwareRoute = isHardwareCompanionRoute(req.method ?? '', url.pathname);
   if (!loopback && !claiming && !nodeIngress) {
     const authorization = req.headers.authorization;
     const device = /^Bearer [A-Za-z0-9_-]{43}$/i.test(authorization ?? '') ? mobilePairing?.verifyBearer(authorization) : null;
-    if (!device) {
+    if (device) {
+      pairedRequests.add(req);
+      rememberMobileResponse(device.id, res);
+    } else if (hardwareRoute && verifyPairedNodeBearer(authorization)) {
+      pairedRequests.add(req);
+    } else {
       res.setHeader('WWW-Authenticate', 'Bearer');
       return respond(res, 401, { error: 'Pair this phone with the monitor.' });
     }
+  } else if (loopback && hardwareRoute && req.headers.authorization && verifyPairedNodeBearer(req.headers.authorization)) {
     pairedRequests.add(req);
-    rememberMobileResponse(device.id, res);
   }
   if (url.pathname.startsWith('/api/mobile/')) return handleMobile(req, res, url, loopback);
   if (url.pathname === '/api/transport' || url.pathname.startsWith('/api/transport/')) {
@@ -2457,6 +3351,12 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
   if (url.pathname.startsWith('/api/whatsapp/') || /^\/api\/snapshots\/[^/]+\/whatsapp$/.test(url.pathname)) {
     return handleWhatsApp(req, res, url, loopback);
+  }
+  if (url.pathname === '/api/frames' || url.pathname.startsWith('/api/frames/')) {
+    return handleFrames(req, res, url);
+  }
+  if (url.pathname === '/api/director' || url.pathname.startsWith('/api/director/')) {
+    return handleDirector(req, res, url);
   }
   if (/^\/api\/(?:nodes|packs|automations|mcp)(?:\/|$)/.test(url.pathname)) return handleSpatial(req, res, url);
   if (/^\/api\/clips(?:\/|$)/.test(url.pathname)) return handleClips(req, res, url);
@@ -2580,6 +3480,9 @@ function integer(name: string, fallback: number, min: number, max: number) {
 }
 
 const heartbeat = setInterval(publish, 1_000);
+const heatmapDecay = setInterval(() => {
+  for (const tracker of heatmaps.values()) tracker.applyDecay(0.999);
+}, 60_000).unref();
 function serve(req: IncomingMessage, res: ServerResponse) {
   void handle(req, res).catch(() => {
     if (res.headersSent) res.destroy();
@@ -2593,7 +3496,9 @@ async function close() {
   if (shutdown.signal.aborted) return;
   shutdown.abort();
   clearInterval(heartbeat);
+  clearInterval(heatmapDecay);
   unsubscribeSpatialEvents();
+  nightShift.dispose();
   tallyLight.dispose();
   stopPlayback();
   for (const client of clients) client.end();
@@ -2606,6 +3511,7 @@ async function close() {
     recorderStopped,
     routerStopped,
     homeAssistant?.close(),
+    autopilotMqtt?.close(),
     remoteTransport.stop(),
     poseRuntime.dispose(),
   ]);
