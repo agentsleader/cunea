@@ -6,6 +6,7 @@
   "license": "AGPL-3.0-only",
   "workspaces": [
     "services/monitor",
+    "services/relay",
     "packages/shared"
   ],
   "engines": {
@@ -13,13 +14,14 @@
   },
   "scripts": {
     "start": "node services/monitor/src/server.ts",
+    "start:relay": "node services/relay/src/server.ts",
     "eval": "node services/monitor/src/eval-cli.ts",
     "breathing": "node services/monitor/src/breathing-cli.ts",
     "reflux": "node services/monitor/src/reflux-cli.ts",
-    "typecheck": "tsc -p packages/shared --noEmit && tsc -p services/monitor --noEmit",
+    "typecheck": "tsc -p packages/shared --noEmit && tsc -p services/monitor --noEmit && tsc -p services/relay --noEmit",
     "fixtures": "node -e \"require('node:fs').mkdirSync('fixtures', { recursive: true })\" && ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=gray:s=768x512:r=10 -t 12 -c:v libx264 -pix_fmt yuv420p -an fixtures/staged-roll.mp4 && ffmpeg -hide_banner -loglevel error -y -i fixtures/staged-roll.mp4 -frames:v 1 -threads 1 -update 1 fixtures/poster.jpg",
     "pretest": "npm run fixtures",
-    "test": "node --test services/monitor/test/*.test.ts"
+    "test": "node --test services/monitor/test/*.test.ts services/relay/test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

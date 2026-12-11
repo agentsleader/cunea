@@ -58,6 +58,8 @@ import type { SpatialMcpContext } from './mcp-server.ts';
 import { createVisionDetector, MlxVlmDetector } from './vision-providers.ts';
 import type { VisionProviderKind } from './vision-providers.ts';
 import { HomeAssistantBridge } from './ha-bridge.ts';
+import { createRemoteTransportManager } from './remote-transport.ts';
+import type { RemoteApiRequest, RemoteApiResponse, TransportConfigPatch } from './remote-transport.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixture = resolve(root, 'fixtures/staged-roll.mp4');
@@ -143,6 +145,18 @@ const go2rtcPorts = {
   webrtc: integer('GO2RTC_WEBRTC_PORT', 8555, 1024, 65535),
 };
 const alerts = createAlertDispatcherFromEnv(process.env, 'http://127.0.0.1:' + port);
+const remoteTransport = createRemoteTransportManager({
+  dataDir: nurseryDirectory,
+  port,
+  lanBound: lanEnabled,
+  dispatchLocalApi: dispatchRemoteApi,
+});
+if (process.env.RELAY_URL?.trim()) {
+  void remoteTransport.updateConfig({
+    relayEnabled: true,
+    relayUrl: process.env.RELAY_URL.trim(),
+  }).catch(() => undefined);
+}
 
 const ready: MonitorSnapshot = {
   runId: null, mode: 'live', source: 'preview', modelAvailable: Boolean(baseModelDetector),
@@ -1342,6 +1356,7 @@ const nurseryRoutes: Record<string, readonly string[]> = {
   '/api/nursery/audit': ['GET'],
   '/api/nursery/gestures': ['GET'],
   '/api/nursery/safe-sleep': ['POST'],
+  '/api/nursery/pause': ['POST'],
   '/api/nursery/voice-clips': ['GET', 'POST'],
   '/api/guests': ['GET', 'POST'],
   '/api/guests/revoke': ['POST'],
@@ -1489,6 +1504,17 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
     switch (url.pathname) {
       case '/api/nursery/safe-sleep':
         return await safeSleep(req, res, url);
+      case '/api/nursery/pause': {
+        const body = await readCameraBody(req).catch(() => ({}));
+        const minutes = body && typeof body === 'object' && typeof (body as { minutes?: unknown }).minutes === 'number'
+          ? (body as { minutes: number }).minutes : 15;
+        if (!Number.isFinite(minutes) || minutes < 1 || minutes > 180) {
+          throw new ThinginoError(400, 'Choose a pause duration from 1 to 180 minutes.');
+        }
+        nursery?.pauseAlerts(minutes);
+        publish();
+        return respond(res, 200, { pausedMinutes: minutes, parentPausedUntil: snapshot().nursery?.parentPausedUntil ?? null });
+      }
       case '/api/nursery/voice-clips': {
         if (write) {
           const clip = await saveVoiceClip(req);
@@ -1921,6 +1947,96 @@ function isLoopbackPeer(address: string | undefined) {
   return address === '::1' || /^(::ffff:)?127\./i.test(address ?? '');
 }
 
+async function dispatchRemoteApi(req: RemoteApiRequest): Promise<RemoteApiResponse> {
+  const method = req.method.toUpperCase();
+  const path = req.path.split('?')[0];
+  if (method === 'GET' && path === '/api/snapshot') {
+    return { status: 200, body: snapshot() };
+  }
+  if (method === 'GET' && path === '/api/alerts/history') {
+    return { status: 200, body: alerts.history() };
+  }
+  if (method === 'GET' && path === '/api/clips') {
+    return { status: 200, body: { clips: recentClips } };
+  }
+  if (method === 'GET' && path === '/api/nursery/climate') {
+    return { status: 200, body: climate.latest() };
+  }
+  if (method === 'GET' && path === '/api/nursery/sleep-summary') {
+    const cameraId = activeCameraId ?? cameras.selectedId;
+    const entries = cameraId ? await sleepLog.read(cameraId) : [];
+    const end = Date.now();
+    return { status: 200, body: summarizeSleep(entries, end - 12 * 3_600_000, end) };
+  }
+  if (method === 'GET' && path === '/api/nodes') {
+    return { status: 200, body: { nodes: nodes.listNodes() } };
+  }
+  if (method === 'GET' && path === '/api/packs') {
+    return { status: 200, body: { packs: packs.list() } };
+  }
+  if (method === 'GET' && path === '/api/automations') {
+    return { status: 200, body: { rules: automationRules } };
+  }
+  if (method === 'GET' && path === '/api/remote/status') {
+    return { status: 200, body: await remoteTransport.getStatus() };
+  }
+  if (method === 'POST' && path === '/api/pause') {
+    session?.pause();
+    cancelSoothing();
+    void router?.setSoothingAudio().catch(() => undefined);
+    return { status: 200, body: snapshot() };
+  }
+  if (method === 'POST' && path === '/api/resume') {
+    session?.resume();
+    return { status: 200, body: snapshot() };
+  }
+  if (method === 'POST' && path === '/api/audio/toggle') {
+    audioEnabled = enabledSetting(req.body);
+    session?.setAudioEnabled(audioEnabled);
+    publish();
+    return { status: 200, body: snapshot() };
+  }
+  return { status: 404, body: { error: 'Remote route unavailable.' } };
+}
+
+async function handleTransport(req: IncomingMessage, res: ServerResponse, url: URL, loopback: boolean) {
+  privateResponse(res);
+  const write = req.method === 'PUT' || req.method === 'POST' || req.method === 'DELETE';
+  if (!sameOrigin(req) || (!loopback && write) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Manage remote transports on localhost.' });
+  }
+  try {
+    if (url.pathname === '/api/transport' && req.method === 'GET') {
+      const refreshTailscale = url.searchParams.get('refresh') === '1';
+      return respond(res, 200, await remoteTransport.getStatus({ refreshTailscale }));
+    }
+    if (url.pathname === '/api/transport' && (req.method === 'PUT' || req.method === 'POST')) {
+      const body = await readCameraBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return respond(res, 400, { error: 'Enter remote transport settings.' });
+      }
+      const status = await remoteTransport.updateConfig(body as TransportConfigPatch);
+      return respond(res, 200, status);
+    }
+    if (url.pathname === '/api/transport/invite' && req.method === 'POST') {
+      const body = await readCameraBody(req).catch(() => ({}));
+      const ttlMinutes = body && typeof body === 'object' && typeof (body as { ttlMinutes?: unknown }).ttlMinutes === 'number'
+        ? (body as { ttlMinutes: number }).ttlMinutes : 15;
+      const invite = await remoteTransport.createRelayInvite(ttlMinutes);
+      recordAudit({ kind: 'guest_link_created', actor: 'Local viewer', detail: 'relay_invite', cameraId: activeCameraId });
+      return respond(res, 201, invite);
+    }
+    if (url.pathname === '/api/transport/invites' && req.method === 'DELETE') {
+      const result = await remoteTransport.revokeAllInvites();
+      recordAudit({ kind: 'guest_link_revoked', actor: 'Local viewer', detail: 'relay_invites', cameraId: activeCameraId });
+      return respond(res, 200, result);
+    }
+    return respond(res, 405, { error: 'Method unavailable.' });
+  } catch (error) {
+    return respond(res, 400, { error: error instanceof Error ? error.message : 'Check the remote transport settings.' });
+  }
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse) {
   const host = req.headers.host?.toLowerCase();
   const loopbackHost = host === '127.0.0.1:' + port || host === 'localhost:' + port;
@@ -1951,6 +2067,9 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     rememberMobileResponse(device.id, res);
   }
   if (url.pathname.startsWith('/api/mobile/')) return handleMobile(req, res, url, loopback);
+  if (url.pathname === '/api/transport' || url.pathname.startsWith('/api/transport/')) {
+    return handleTransport(req, res, url, loopback);
+  }
   if (url.pathname.startsWith('/api/whatsapp/') || /^\/api\/snapshots\/[^/]+\/whatsapp$/.test(url.pathname)) {
     return handleWhatsApp(req, res, url, loopback);
   }
@@ -2082,7 +2201,7 @@ async function close() {
     server.close();
     server.closeAllConnections();
   }
-  await Promise.allSettled([recorderStopped, routerStopped, homeAssistant?.close()]);
+  await Promise.allSettled([recorderStopped, routerStopped, homeAssistant?.close(), remoteTransport.stop()]);
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => { void close(); });
@@ -2091,6 +2210,7 @@ function listening() {
   console.log('Cunea monitor is available at http://127.0.0.1:' + port);
   homeAssistant?.publishSnapshot(snapshot());
   homeAssistant?.connect();
+  void remoteTransport.start().catch(() => undefined);
   refreshSoundRecommendation();
   if (startupId) {
     void watchCamera(startupId, {}).catch((error: unknown) => {
