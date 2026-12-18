@@ -506,9 +506,15 @@ export class BreathingMonitor {
     const spawnVideo = this.options.spawnImpl ?? spawn;
     let child: VideoProcess;
     try {
+      const decodeArgs = process.platform === 'darwin'
+        ? ['-analyzeduration', '500000', '-probesize', '524288', '-flags', 'low_delay', '-flags2', 'fast',
+           '-hwaccel', 'videotoolbox', '-skip_loop_filter:v', 'all', '-skip_frame:v', 'bidir']
+        : ['-fflags', 'nobuffer', '-flags', 'low_delay', '-flags2', 'fast',
+           '-skip_loop_filter:v', 'all', '-skip_frame:v', 'bidir'];
       child = spawnVideo('ffmpeg', [
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-nostats',
         '-rtsp_transport', 'tcp', '-timeout', '15000000', '-allowed_media_types', 'video',
+        ...decodeArgs,
         '-threads', '1', '-i', this.options.rtspUrl, ...grayVideoOutputArgs(this.format),
       ], { stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {

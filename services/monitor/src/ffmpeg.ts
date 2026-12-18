@@ -18,10 +18,12 @@ export function readFrames(
   const previewOnly = input.kind === 'rtsp' && Boolean(input.previewOnly) && !input.fullResolution;
   const sourceArgs = input.kind === 'clip'
     ? ['-re', '-i', input.path]
-    : ['-rtsp_transport', 'tcp', '-timeout', '15000000',
+    : ['-rtsp_transport', 'tcp', '-timeout', '15000000', '-allowed_media_types', 'video',
+       '-fflags', 'nobuffer', '-flags', 'low_delay',
        ...(input.fastProbe
-         ? ['-analyzeduration', '300000', '-probesize', '262144', '-thread_type', 'slice']
+         ? ['-analyzeduration', '300000', '-probesize', '262144', ...(previewOnly ? [] : ['-thread_type', 'slice'])]
          : ['-analyzeduration', '1000000', '-probesize', '1000000']),
+       ...(previewOnly ? ['-threads', '1', '-skip_frame:v', 'nokey'] : []),
        '-flags2', 'fast',
        '-i', input.url];
   // select preserves source PTS. An fps filter can invent timestamps for repeated frames.

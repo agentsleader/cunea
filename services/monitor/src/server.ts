@@ -101,6 +101,10 @@ import { careTotalsFromDossier, generateMorningRecap } from './morning-recap.ts'
 import type { MorningRecapSleepBout, MorningRecapTempPoint } from './morning-recap.ts';
 import { CrdtSyncLedger } from './crdt-sync.ts';
 import type { CrdtDeltaPacket, VectorClock } from './crdt-sync.ts';
+import { VisionRouter } from './cloud-vision.ts';
+import type { CloudVisionConfig } from './cloud-vision.ts';
+import { compileNaturalZoneRule, evaluateZoneRule, ZoneRuleStore } from './zone-rules.ts';
+import type { VlmZoneRule, ZoneRect, ZoneRuleAction, ZoneRuleEvaluationResult, ZoneRuleTriggerMode } from './zone-rules.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixture = resolve(root, 'fixtures/staged-roll.mp4');
@@ -255,6 +259,20 @@ const baseModelDetector = process.env.VLM_MODEL
   ? createVisionDetector({ kind: vlmProvider, baseUrl: vlmBaseUrl, model: process.env.VLM_MODEL,
     apiKey: process.env.VLM_API_KEY, ...vlmOptions })
   : undefined;
+const visionRouter = VisionRouter.open(nurseryDirectory, {
+  ...(process.env.VLM_MODEL?.trim()
+    ? {
+        localBaseUrl: vlmBaseUrl,
+        localModel: process.env.VLM_MODEL.trim(),
+        localApiKey: process.env.VLM_API_KEY,
+        allowPrivateLocal: vlmOptions.allowPrivateNetwork,
+      }
+    : {}),
+});
+const zoneRules = ZoneRuleStore.open(nurseryDirectory);
+const ZONE_RULE_EVAL_INTERVAL_MS = 3_000;
+let zoneRulesInFlight = false;
+const lastZoneRuleEvalAt = new Map<string, number>();
 function modelFor(cribRoi?: CameraNurseryConfig['cribRoi']) {
   return baseModelDetector && process.env.MOTION_GATE !== '0'
     ? new MotionGatedDetector(baseModelDetector, new MotionGate({ roi: cribRoi ?? undefined }))
@@ -612,6 +630,7 @@ function clearPlayback() {
   centerStage.reset();
   lastPoseObservation = null;
   lastPoseFrameAt = 0;
+  lastZoneRuleEvalAt.clear();
   session?.dispose();
   session = undefined;
   lastSleepPosition = UNKNOWN_POSITION;
@@ -794,6 +813,146 @@ function processPoseObservation(cameraId: string | undefined, observation: PoseO
   });
 }
 
+function visionCloudDestinationLabel(): string {
+  const baseUrl = visionRouter.getPublicStatus().cloud.baseUrl;
+  if (!baseUrl) return 'vision-cloud';
+  try {
+    return 'vision-cloud:' + new URL(baseUrl).host;
+  } catch {
+    return 'vision-cloud';
+  }
+}
+
+function visionProviderPayload() {
+  const status = visionRouter.getPublicStatus();
+  return {
+    ...status,
+    activeTier: status.tierActive,
+    usage: {
+      ...status.usage,
+      checksToday: status.usage.cloudChecksToday,
+    },
+  };
+}
+
+function serializeZoneRule(rule: VlmZoneRule) {
+  return {
+    ...rule,
+    motionGated: rule.triggerMode === 'motion_gated',
+    lastVerdict: rule.lastVerdict
+      ? {
+          ...rule.lastVerdict,
+          triggered: rule.lastVerdict.conditionMet,
+          evaluatedAt: rule.lastEvaluatedAt,
+        }
+      : null,
+  };
+}
+
+function applyZoneRuleEvaluationEffects(
+  rule: VlmZoneRule,
+  evaluation: ZoneRuleEvaluationResult,
+  frameJpeg: Uint8Array,
+) {
+  if (evaluation.tier === 'cloud' && evaluation.croppedBytes > 0) {
+    airGap.recordExternal(evaluation.croppedBytes, visionCloudDestinationLabel());
+  }
+  if (!evaluation.shouldAlert) return;
+
+  const alertId = randomUUID();
+  const alertMessage = `${rule.name}: ${evaluation.reason}`;
+  const room = cameras.profile(rule.cameraId)?.name ?? 'Nursery';
+  cameraLastAlertAt.set(rule.cameraId, Date.now());
+  spatialEvents.emit({
+    id: alertId,
+    kind: 'zone_rule_alert',
+    nodeId: rule.cameraId,
+    room,
+    dataTier: 'semantic_only',
+    summary: alertMessage,
+    payload: {
+      ruleId: rule.id,
+      ruleName: rule.name,
+      zoneLabel: rule.zoneLabel,
+      action: rule.action,
+      confidence: evaluation.confidence,
+      tier: evaluation.tier,
+      model: evaluation.model,
+    },
+    recordedAt: evaluation.evaluatedAt,
+  });
+  session?.addNurseryEvent({
+    id: alertId,
+    kind: 'rule',
+    message: alertMessage,
+    source: 'model',
+    detectedAt: evaluation.evaluatedAt,
+    frameMs: 0,
+    elapsedMs: 0,
+  });
+  recordSleep(rule.cameraId, 'custom_rule', { timestamp: evaluation.evaluatedAt, detail: alertMessage });
+
+  if (!isAlertsPaused() && rule.action !== 'log_event') {
+    void alerts.dispatch({
+      id: alertId,
+      kind: 'roll',
+      title: `Zone Rule: ${rule.name}`,
+      message: alertMessage,
+      source: 'model',
+      detectedAt: evaluation.evaluatedAt,
+    }).catch(() => undefined);
+    nightShift.dispatchAlert({
+      alertId,
+      kind: 'zone_rule',
+      message: alertMessage,
+    });
+    if (rule.action === 'camera_chime' && rule.cameraId === activeCameraId &&
+        router?.running && session?.snapshot().status === 'online') {
+      void playCameraSound(rule.cameraId, 'shush', 5, true).catch(() => undefined);
+    } else if (rule.action === 'whatsapp_photo' && whatsapp.getPublicConfig().configured) {
+      const photoBuf = Buffer.from(frameJpeg.buffer, frameJpeg.byteOffset, frameJpeg.byteLength);
+      void sendWhatsAppPhoto(photoBuf, rule.cameraId, 'Zone rule alert', alertMessage).catch(() => undefined);
+    } else if (rule.action === 'pause_other_cameras') {
+      nursery?.pauseAlerts(15);
+    }
+  }
+  publish();
+}
+
+function handleZoneRuleFrame(jpeg: Buffer, signal: AbortSignal, cameraId?: string) {
+  if (!cameraId || zoneRulesInFlight || signal.aborted || shutdown.signal.aborted) return;
+  if (visionRouter.getPublicStatus().tierActive === 'unconfigured') return;
+  const now = Date.now();
+  const dueRules = zoneRules
+    .listRules(cameraId)
+    .filter((rule) => rule.enabled && now - (lastZoneRuleEvalAt.get(rule.id) ?? -Infinity) >= ZONE_RULE_EVAL_INTERVAL_MS);
+  if (dueRules.length === 0) return;
+
+  zoneRulesInFlight = true;
+  const frameCopy = new Uint8Array(Buffer.from(jpeg));
+  void (async () => {
+    for (const rule of dueRules) {
+      if (signal.aborted || shutdown.signal.aborted) break;
+      if (visionRouter.getPublicStatus().tierActive === 'unconfigured') break;
+      const latest = zoneRules.getRule(rule.id);
+      if (!latest?.enabled) continue;
+      lastZoneRuleEvalAt.set(rule.id, Date.now());
+      try {
+        const evalSignal = AbortSignal.any([signal, shutdown.signal]);
+        const evaluation = await evaluateZoneRule(visionRouter, zoneRules, rule.id, frameCopy, {
+          force: false,
+          signal: evalSignal,
+        });
+        applyZoneRuleEvaluationEffects(latest, evaluation, frameCopy);
+      } catch {
+        // Non-fatal: background zone rule failures must never interrupt live monitoring.
+      }
+    }
+  })().finally(() => {
+    zoneRulesInFlight = false;
+  });
+}
+
 function handlePoseFrame(jpeg: Buffer, signal: AbortSignal, cameraId?: string) {
   if (!poseEnabled || poseInFlight || signal.aborted) return;
   const now = Date.now();
@@ -847,6 +1006,7 @@ function start(mode: RunMode, input: VideoInput, modelLabels: MonitorSnapshot['r
       onLiveFrame: (frame, signal) => {
         monitoring.frame(frame, signal);
         handlePoseFrame(frame.jpeg, signal, id);
+        handleZoneRuleFrame(frame.jpeg, signal, id);
       },
       onPositionChange: (position) => recordSleepPosition(id, position),
       alertsPaused: () => monitoring.alertsPaused,
@@ -2050,6 +2210,8 @@ const MAX_FRAME_SEND_BODY = Math.ceil(MAX_FAMILY_FRAME_MEDIA_BYTES / 3) * 4 + 16
 const MAX_SOUND_TRAIN_BODY = 4 * 1024 * 1024;
 const MAX_WAVE4_AUDIO_BODY = 4 * 1024 * 1024;
 const MAX_SMART_LOCATION_BODY = 8 * 1024 * 1024;
+const MAX_ZONE_RULE_IMAGE_BODY = 8 * 1024 * 1024;
+const MAX_ZONE_RULE_PATCH_BODY = 16 * 1024;
 const MAX_SYNC_MERGE_BODY = 4 * 1024 * 1024;
 const SAFETY_GUARDIAN_CONFIG_KEYS: ReadonlyArray<keyof SafetyGuardianConfig> = [
   'railLineY', 'climbVelocityThresholdPerSec', 'climbPredictHorizonSec', 'occlusionSeconds', 'cooldownSeconds',
@@ -2188,6 +2350,33 @@ function buildLatestPoseHints(): CalibrationPoseHint[] {
     ...(headY !== undefined ? { headY } : {}),
     ...(hipY !== undefined ? { hipY } : {}),
   }];
+}
+
+async function latestLiveCameraJpeg(): Promise<Buffer | undefined> {
+  const live = currentCameraPhoto();
+  if (live) return live;
+  if (activeRtsp) {
+    return await captureLivePhoto(activeRtsp.url, activeRtsp.lifetime.signal).catch(() => undefined);
+  }
+  return undefined;
+}
+
+function decodeJpegBase64(raw: unknown): Uint8Array {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ThinginoError(400, 'Provide a non-empty base64 JPEG image.');
+  }
+  let cleaned = raw.trim();
+  const dataPrefix = /^data:image\/jpe?g;base64,/i;
+  if (dataPrefix.test(cleaned)) cleaned = cleaned.replace(dataPrefix, '');
+  cleaned = cleaned.replace(/[\r\n\s]/g, '');
+  if (!cleaned || cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw new ThinginoError(400, 'Invalid base64 JPEG image.');
+  }
+  const decoded = Buffer.from(cleaned, 'base64');
+  if (decoded.length < 4 || decoded[0] !== 0xff || decoded[1] !== 0xd8) {
+    throw new ThinginoError(400, 'Input image is not a valid JPEG.');
+  }
+  return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
 }
 
 async function latestAvailableSnapshotJpeg(): Promise<Buffer | undefined> {
@@ -3483,6 +3672,293 @@ async function handleNursery(req: IncomingMessage, res: ServerResponse, url: URL
   }
 }
 
+async function handleVisionProvider(req: IncomingMessage, res: ServerResponse) {
+  privateResponse(res);
+  const write = req.method === 'POST';
+  if (!sameOrigin(req) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Manage vision provider settings from the local viewer.' });
+  }
+  if (req.method === 'GET') {
+    return respond(res, 200, visionProviderPayload());
+  }
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'GET, POST');
+    return respond(res, 405, { error: 'Method unavailable.' });
+  }
+  try {
+    const body = await readCameraBody(req, 8 * 1024);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new ThinginoError(400, 'Enter vision provider settings.');
+    }
+    const raw = body as Record<string, unknown>;
+    const patch: Partial<CloudVisionConfig> = {};
+    if (Object.hasOwn(raw, 'enabled')) {
+      if (typeof raw.enabled !== 'boolean') throw new ThinginoError(400, 'enabled must be a boolean.');
+      patch.enabled = raw.enabled;
+    }
+    if (Object.hasOwn(raw, 'baseUrl')) {
+      if (typeof raw.baseUrl !== 'string') throw new ThinginoError(400, 'baseUrl must be a string.');
+      patch.baseUrl = raw.baseUrl;
+    }
+    if (Object.hasOwn(raw, 'model')) {
+      if (typeof raw.model !== 'string') throw new ThinginoError(400, 'model must be a string.');
+      patch.model = raw.model;
+    }
+    if (Object.hasOwn(raw, 'apiKey')) {
+      if (typeof raw.apiKey !== 'string') throw new ThinginoError(400, 'apiKey must be a string.');
+      patch.apiKey = raw.apiKey;
+    }
+    if (Object.hasOwn(raw, 'maxChecksPerDay')) {
+      if (typeof raw.maxChecksPerDay !== 'number') throw new ThinginoError(400, 'maxChecksPerDay must be a number.');
+      patch.maxChecksPerDay = raw.maxChecksPerDay;
+    }
+    if (Object.hasOwn(raw, 'zeroRetention')) {
+      if (typeof raw.zeroRetention !== 'boolean') throw new ThinginoError(400, 'zeroRetention must be a boolean.');
+      patch.zeroRetention = raw.zeroRetention;
+    }
+    if (Object.hasOwn(raw, 'timeoutMs')) {
+      if (typeof raw.timeoutMs !== 'number') throw new ThinginoError(400, 'timeoutMs must be a number.');
+      patch.timeoutMs = raw.timeoutMs;
+    }
+    visionRouter.updateCloudConfig(patch);
+    return respond(res, 200, visionProviderPayload());
+  } catch (error) {
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    if (error instanceof TypeError || error instanceof RangeError) {
+      return respond(res, 400, { error: error.message });
+    }
+    throw error;
+  }
+}
+
+async function handleZoneRules(req: IncomingMessage, res: ServerResponse, url: URL) {
+  privateResponse(res);
+  const write = req.method === 'POST' || req.method === 'DELETE';
+  if (!sameOrigin(req) || (write && !localViewer(req))) {
+    return respond(res, 403, { error: 'Manage zone rules from the local viewer.' });
+  }
+  const { pathname } = url;
+  const { method } = req;
+  try {
+    if (pathname === '/api/zone-rules') {
+      if (method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      const cameraId = url.searchParams.get('cameraId')?.trim() || undefined;
+      return respond(res, 200, { rules: zoneRules.listRules(cameraId).map(serializeZoneRule) });
+    }
+    if (pathname === '/api/zone-rules/compile') {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      const body = await readCameraBody(req, MAX_ZONE_RULE_IMAGE_BODY);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ThinginoError(400, 'Enter a natural-language zone rule description.');
+      }
+      const raw = body as Record<string, unknown>;
+      if (typeof raw.naturalPrompt !== 'string' || !raw.naturalPrompt.trim()) {
+        throw new ThinginoError(400, 'naturalPrompt must be a non-empty string.');
+      }
+      let cameraId = activeCameraId ?? cameras.selectedId ?? 'default';
+      if (raw.cameraId !== undefined) {
+        if (typeof raw.cameraId !== 'string' || !raw.cameraId.trim()) {
+          throw new ThinginoError(400, 'cameraId must be a non-empty string.');
+        }
+        cameraId = raw.cameraId.trim();
+      }
+      let preferTier: 'auto' | 'local' | 'cloud' | undefined;
+      if (raw.preferTier !== undefined) {
+        if (raw.preferTier !== 'auto' && raw.preferTier !== 'local' && raw.preferTier !== 'cloud') {
+          throw new ThinginoError(400, 'preferTier must be auto, local, or cloud.');
+        }
+        preferTier = raw.preferTier;
+      }
+      let zoneRect: ZoneRect | undefined;
+      if (raw.zoneRect !== undefined) {
+        if (!raw.zoneRect || typeof raw.zoneRect !== 'object' || Array.isArray(raw.zoneRect)) {
+          throw new ThinginoError(400, 'zoneRect must be an object with x, y, width, and height.');
+        }
+        zoneRect = raw.zoneRect as ZoneRect;
+      }
+      let frameJpeg: Uint8Array | undefined;
+      if (raw.jpegBase64 !== undefined) {
+        frameJpeg = decodeJpegBase64(raw.jpegBase64);
+      } else {
+        const live = await latestLiveCameraJpeg();
+        if (live) frameJpeg = new Uint8Array(live.buffer, live.byteOffset, live.byteLength);
+      }
+
+      const requestAbort = new AbortController();
+      const onClose = () => requestAbort.abort();
+      res.once('close', onClose);
+      const signal = AbortSignal.any([requestAbort.signal, shutdown.signal]);
+      const beforeCloudBytes = visionRouter.getUsageSnapshot().cloudBytesToday;
+      try {
+        const compiled = await compileNaturalZoneRule(visionRouter, {
+          cameraId,
+          naturalPrompt: raw.naturalPrompt,
+          ...(frameJpeg ? { frameJpeg } : {}),
+          ...(zoneRect ? { zoneRect } : {}),
+          ...(preferTier ? { preferTier } : {}),
+          signal,
+        });
+        const afterCloudBytes = visionRouter.getUsageSnapshot().cloudBytesToday;
+        if (afterCloudBytes > beforeCloudBytes) {
+          airGap.recordExternal(afterCloudBytes - beforeCloudBytes, visionCloudDestinationLabel());
+        }
+        const saved = zoneRules.saveRule(compiled);
+        return respond(res, 201, { rule: serializeZoneRule(saved) });
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+
+    const match = /^\/api\/zone-rules\/([A-Za-z0-9_-]{1,128})(?:\/(evaluate))?$/.exec(pathname);
+    if (!match) {
+      return respond(res, 404, { error: 'Zone rule endpoint unavailable.' });
+    }
+    const [, ruleId, subaction] = match;
+
+    if (subaction === 'evaluate') {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return respond(res, 405, { error: 'Method unavailable.' });
+      }
+      const existing = zoneRules.getRule(ruleId);
+      if (!existing) return respond(res, 404, { error: 'Zone rule not found.' });
+
+      const body = await readOptionalJsonBody(req, MAX_ZONE_RULE_IMAGE_BODY);
+      if (body.force !== undefined && typeof body.force !== 'boolean') {
+        throw new ThinginoError(400, 'force must be a boolean.');
+      }
+      const force = Boolean(body.force);
+      let frameJpeg: Uint8Array | undefined;
+      if (body.jpegBase64 !== undefined) {
+        frameJpeg = decodeJpegBase64(body.jpegBase64);
+      } else {
+        const live = await latestLiveCameraJpeg();
+        if (live) frameJpeg = new Uint8Array(live.buffer, live.byteOffset, live.byteLength);
+      }
+      if (!frameJpeg) {
+        throw new ThinginoError(400, 'No camera frame available yet. Provide jpegBase64 or start a live camera feed.');
+      }
+
+      const requestAbort = new AbortController();
+      const onClose = () => requestAbort.abort();
+      res.once('close', onClose);
+      const signal = AbortSignal.any([requestAbort.signal, shutdown.signal]);
+      try {
+        const evaluation = await evaluateZoneRule(visionRouter, zoneRules, ruleId, frameJpeg, { force, signal });
+        const updated = zoneRules.getRule(ruleId) ?? existing;
+        applyZoneRuleEvaluationEffects(updated, evaluation, frameJpeg);
+        return respond(res, 200, {
+          evaluation: {
+            ...evaluation,
+            alertTriggered: evaluation.shouldAlert,
+          },
+          rule: serializeZoneRule(updated),
+        });
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+
+    if (method === 'POST') {
+      if (!zoneRules.getRule(ruleId)) return respond(res, 404, { error: 'Zone rule not found.' });
+      const body = await readCameraBody(req, MAX_ZONE_RULE_PATCH_BODY);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ThinginoError(400, 'Enter zone rule updates.');
+      }
+      const raw = body as Record<string, unknown>;
+      const patch: Partial<Omit<VlmZoneRule, 'id' | 'createdAt'>> = {};
+      if (Object.hasOwn(raw, 'enabled')) {
+        if (typeof raw.enabled !== 'boolean') throw new ThinginoError(400, 'enabled must be a boolean.');
+        patch.enabled = raw.enabled;
+      }
+      if (Object.hasOwn(raw, 'name')) {
+        if (typeof raw.name !== 'string') throw new ThinginoError(400, 'name must be a string.');
+        patch.name = raw.name;
+      }
+      if (Object.hasOwn(raw, 'zoneLabel')) {
+        if (typeof raw.zoneLabel !== 'string') throw new ThinginoError(400, 'zoneLabel must be a string.');
+        patch.zoneLabel = raw.zoneLabel;
+      }
+      if (Object.hasOwn(raw, 'action')) {
+        if (typeof raw.action !== 'string') throw new ThinginoError(400, 'action must be a string.');
+        patch.action = raw.action as ZoneRuleAction;
+      }
+      if (Object.hasOwn(raw, 'triggerMode')) {
+        if (typeof raw.triggerMode !== 'string') throw new ThinginoError(400, 'triggerMode must be a string.');
+        patch.triggerMode = raw.triggerMode as ZoneRuleTriggerMode;
+      }
+      if (Object.hasOwn(raw, 'minConfidence')) {
+        if (typeof raw.minConfidence !== 'number') throw new ThinginoError(400, 'minConfidence must be a number.');
+        patch.minConfidence = raw.minConfidence;
+      }
+      if (Object.hasOwn(raw, 'cooldownSeconds')) {
+        if (typeof raw.cooldownSeconds !== 'number') throw new ThinginoError(400, 'cooldownSeconds must be a number.');
+        patch.cooldownSeconds = raw.cooldownSeconds;
+      }
+      if (Object.hasOwn(raw, 'holdChecks')) {
+        if (typeof raw.holdChecks !== 'number') throw new ThinginoError(400, 'holdChecks must be a number.');
+        patch.holdChecks = raw.holdChecks;
+      }
+      if (Object.hasOwn(raw, 'zoneRect')) {
+        if (!raw.zoneRect || typeof raw.zoneRect !== 'object' || Array.isArray(raw.zoneRect)) {
+          throw new ThinginoError(400, 'zoneRect must be an object.');
+        }
+        patch.zoneRect = raw.zoneRect as ZoneRect;
+      }
+      if (Object.hasOwn(raw, 'evaluationPrompt')) {
+        if (typeof raw.evaluationPrompt !== 'string') throw new ThinginoError(400, 'evaluationPrompt must be a string.');
+        patch.evaluationPrompt = raw.evaluationPrompt;
+      }
+      if (Object.hasOwn(raw, 'providerPreference')) {
+        if (raw.providerPreference !== 'auto' && raw.providerPreference !== 'local' && raw.providerPreference !== 'cloud') {
+          throw new ThinginoError(400, 'providerPreference must be auto, local, or cloud.');
+        }
+        patch.providerPreference = raw.providerPreference;
+      }
+      const updated = zoneRules.updateRule(ruleId, patch);
+      return respond(res, 200, { rule: serializeZoneRule(updated) });
+    }
+
+    if (method === 'DELETE') {
+      if (!zoneRules.deleteRule(ruleId)) return respond(res, 404, { error: 'Zone rule not found.' });
+      lastZoneRuleEvalAt.delete(ruleId);
+      return respond(res, 200, { deleted: true, id: ruleId });
+    }
+
+    res.setHeader('Allow', 'POST, DELETE');
+    return respond(res, 405, { error: 'Method unavailable.' });
+  } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof ThinginoError) return respond(res, error.status, { error: error.message });
+    if (error instanceof TypeError || error instanceof RangeError) {
+      return respond(res, 400, { error: error.message });
+    }
+    if (error instanceof Error) {
+      if (/daily budget exhausted/i.test(error.message)) {
+        return respond(res, 429, { error: error.message });
+      }
+      if (/No vision model configured|Vision Cloud is not configured/i.test(error.message)) {
+        return respond(res, 503, { error: error.message });
+      }
+      if (/^Vision (cloud|local) /i.test(error.message)) {
+        return respond(res, 502, { error: error.message });
+      }
+      if (/not found\.$/i.test(error.message)) {
+        return respond(res, 404, { error: error.message });
+      }
+      if ((error as NodeJS.ErrnoException).code) throw error;
+      return respond(res, 400, { error: error.message });
+    }
+    throw error;
+  }
+}
+
 async function handleSync(req: IncomingMessage, res: ServerResponse, url: URL) {
   privateResponse(res);
   const write = req.method === 'POST';
@@ -4288,6 +4764,12 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
   if (url.pathname === '/api/director' || url.pathname.startsWith('/api/director/')) {
     return handleDirector(req, res, url);
+  }
+  if (url.pathname === '/api/vision/provider') {
+    return handleVisionProvider(req, res);
+  }
+  if (url.pathname === '/api/zone-rules' || url.pathname.startsWith('/api/zone-rules/')) {
+    return handleZoneRules(req, res, url);
   }
   if (url.pathname.startsWith('/api/sync/')) {
     return handleSync(req, res, url);
