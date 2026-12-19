@@ -1,0 +1,46 @@
+menu "Cunea Slim-Thingino Overlay"
+
+config BR2_PACKAGE_CUNEA_SLIM_OVERLAY
+	bool "Enable Cunea Slim-Thingino rootfs overlay"
+	default y
+	help
+	  Bakes Cunea privacy defaults into the immutable SquashFS rootfs:
+	  2-second physical button pairing (IPv4 + IPv6 private LAN),
+	  _cunea-eye._tcp mDNS discovery, Cunea P2P agent, zero-watermark
+	  OSD defaults, and WebUI session path-traversal hardening.
+
+if BR2_PACKAGE_CUNEA_SLIM_OVERLAY
+
+config BR2_PACKAGE_CUNEA_BUTTON_PAIRING
+	bool "Bake 2-second physical button pairing (/x/cunea-pair.cgi)"
+	default y
+	help
+	  Installs /var/www/x/cunea-pair.cgi, /usr/sbin/cunea-pair-button,
+	  and wires the 2-second SETUP hold in /etc/thingino-button.conf
+	  while preserving factory reset holds.
+
+config BR2_PACKAGE_CUNEA_P2P_AGENT
+	bool "Bake Cunea P2P / blind relay agent (S96cunea-p2p)"
+	default y
+	help
+	  Installs /etc/init.d/S96cunea-p2p, /usr/sbin/cunea-p2p-agent.sh,
+	  and /var/www/x/cunea-p2p.cgi for optional away-from-home streaming.
+
+config BR2_PACKAGE_CUNEA_ZERO_WATERMARK
+	bool "Hide Thingino OSD watermarks while keeping Privacy Mode"
+	default y
+	help
+	  Pre-configures Raptor OSD elements (logo, camera, uptime, timestamp)
+	  as hidden by default while keeping the ROD renderer available for
+	  Privacy Mode masking.
+
+config BR2_PACKAGE_CUNEA_SESSION_HARDENING
+	bool "Harden WebUI session.sh against cookie path traversal"
+	default y
+	help
+	  Validates session cookies against a strict 32-character lowercase
+	  hexadecimal pattern before reading or deleting session files.
+
+endif
+
+endmenu

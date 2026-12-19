@@ -1,0 +1,5 @@
+CUNEA_FIRMWARE_NAME="Cunea Slim-Thingino"
+CUNEA_FIRMWARE_VERSION="0.1.0"
+UPSTREAM_REPO="https://github.com/themactep/thingino-firmware.git"
+UPSTREAM_COMMIT="e76c6dc"
+BOARD="wyze_cam4_t41nq_os04d10_atbm6062s"

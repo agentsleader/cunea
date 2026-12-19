@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+umask 077
+
+window="${CUNEA_PAIR_WINDOW:-/run/cunea-pair-window}"
+chime_file="${CUNEA_BUTTON_CHIME:-/usr/share/sounds/chime_3.opus}"
+window_dir=$(dirname "$window")
+mkdir -p "$window_dir"
+
+pending=$(mktemp "$window.new.XXXXXX")
+trap 'rm -f "$pending"' EXIT
+trap 'exit 1' HUP INT TERM
+
+now=$(date +%s)
+printf '%s\n' "$((now + 30))" >"$pending"
+chmod 600 "$pending"
+mv -f "$pending" "$window"
+
+if [ -r "$chime_file" ] && command -v play >/dev/null 2>&1; then
+    play "$chime_file" </dev/null >/dev/null 2>&1 || :
+fi

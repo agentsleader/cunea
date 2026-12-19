@@ -16,6 +16,22 @@ respond() {
     exit 0
 }
 
+private_lan() {
+    addr=${1:-}
+    if private_ipv4 "$addr"; then
+        return 0
+    fi
+    # Allow strictly validated private IPv6 LAN (link-local fe80::/10 or ULA fc00::/7) for iOS .local clients.
+    case "$addr" in
+        ''|*[!0-9a-fA-F:]*) return 1 ;;
+    esac
+    lower=$(printf '%s' "$addr" | tr 'A-F' 'a-f')
+    case "$lower" in
+        fe[89ab][0-9a-f]:*|fc[0-9a-f][0-9a-f]:*|fd[0-9a-f][0-9a-f]:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 private_ipv4() {
     case "$1" in
         ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
@@ -65,7 +81,7 @@ closed_window() {
     respond '403 Forbidden' '{"error":"The button pairing window is closed."}'
 }
 
-private_ipv4 "${REMOTE_ADDR:-}" || respond '403 Forbidden' '{"error":"Pairing is available on the private LAN."}'
+private_lan "${REMOTE_ADDR:-}" || respond '403 Forbidden' '{"error":"Pairing is available on the private LAN."}'
 
 case "${REQUEST_METHOD:-}" in
     GET)

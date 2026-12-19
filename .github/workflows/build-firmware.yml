@@ -1,0 +1,96 @@
+name: Build Slim-Thingino Firmware
+
+on:
+  push:
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/build-firmware.yml'
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/build-firmware.yml'
+  workflow_dispatch:
+    inputs:
+      board:
+        description: 'Target board (or all)'
+        required: true
+        default: 'wyze_cam4_t41nq_os04d10_atbm6062s'
+        type: choice
+        options:
+          - wyze_cam4_t41nq_os04d10_atbm6062s
+          - wyze_cam4_t41nq_gc4653_atbm6062s
+          - all
+
+permissions:
+  contents: write
+
+jobs:
+  verify-overlay:
+    name: Verify Slim-Thingino Overlay
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify shell syntax, Kconfig fragment, and UPSTREAM_PIN
+        run: make -C firmware verify-overlay
+
+  build-firmware:
+    name: Build Firmware (${{ matrix.board }})
+    needs: verify-overlay
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        board:
+          - wyze_cam4_t41nq_os04d10_atbm6062s
+          - wyze_cam4_t41nq_gc4653_atbm6062s
+    steps:
+      - name: Skip non-selected board on manual dispatch
+        if: github.event_name == 'workflow_dispatch' && inputs.board != 'all' && inputs.board != matrix.board
+        run: echo "SKIP=1" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+
+      - name: Free runner disk space for Buildroot
+        if: env.SKIP != '1'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Build reproducible Slim-Thingino image in Ubuntu 24.04 container
+        if: env.SKIP != '1'
+        run: make -C firmware BOARD="${{ matrix.board }}" docker-build
+
+      - name: Generate SHA-256 checksums
+        if: env.SKIP != '1'
+        run: |
+          cd firmware/out
+          sha256sum cunea-slim-${{ matrix.board }}.bin > "cunea-slim-${{ matrix.board }}.bin.sha256"
+          ls -lh
+
+      - name: Upload firmware artifact
+        if: env.SKIP != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cunea-slim-${{ matrix.board }}
+          path: |
+            firmware/out/cunea-slim-${{ matrix.board }}.bin
+            firmware/out/cunea-slim-${{ matrix.board }}.bin.sha256
+          if-no-files-found: error
+
+      - name: Attach firmware image to GitHub Release on version tags
+        if: env.SKIP != '1' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG_NAME" >/dev/null 2>&1 || \
+            gh release create "$TAG_NAME" --title "Cunea $TAG_NAME" --generate-notes
+          gh release upload "$TAG_NAME" \
+            "firmware/out/cunea-slim-${{ matrix.board }}.bin" \
+            "firmware/out/cunea-slim-${{ matrix.board }}.bin.sha256" \
+            --clobber

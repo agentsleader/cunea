@@ -1,0 +1,4 @@
+UPSTREAM_REPO=https://github.com/themactep/thingino-firmware.git
+UPSTREAM_COMMIT=e76c6dc
+DEFAULT_BOARD=wyze_cam4_t41nq_os04d10_atbm6062s
+SUPPORTED_BOARDS=wyze_cam4_t41nq_os04d10_atbm6062s wyze_cam4_t41nq_gc4653_atbm6062s

@@ -1,0 +1,7 @@
+# Cunea Slim-Thingino camera discovery service for mdnsd
+type _cunea-eye._tcp
+port 80
+txt product=cunea-slim-thingino
+txt pairing=button-v1
+txt pair_path=/x/cunea-pair.cgi
+txt p2p_path=/x/cunea-p2p.cgi

@@ -1,0 +1,268 @@
+#!/bin/sh
+# Idempotent first-boot provisioning and hardening for Cunea Slim-Thingino.
+# Never sources or evals untrusted SD files; hides Thingino OSD watermarks
+# while preserving Privacy Mode; verifies 2-second button pairing and mDNS.
+set -eu
+umask 077
+
+ROOT="${CUNEA_ROOT:-}"
+DONE_FILE="$ROOT/etc/cunea-firstboot.done"
+ENV_FILE="${CUNEA_FIRSTBOOT_ENV:-$ROOT/mnt/mmcblk0p1/cunea-firstboot.env}"
+RELEASE_FILE="$ROOT/etc/cunea-release"
+API_KEY_FILE="$ROOT/etc/thingino-api.key"
+MDNS_SERVICE_FILE="$ROOT/etc/mdns.d/cunea-eye.service"
+P2P_CONF_FILE="$ROOT/etc/cunea-p2p.conf"
+
+trim_quotes() {
+    val="$1"
+    case "$val" in
+        \"*\") val="${val#\"}"; val="${val%\"}" ;;
+        \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    printf '%s' "$val"
+}
+
+valid_hostname() {
+    val="$1"
+    len="${#val}"
+    [ "$len" -ge 1 ] && [ "$len" -le 63 ] || return 1
+    case "$val" in
+        -*|*-|*[!a-z0-9-]*) return 1 ;;
+    esac
+    return 0
+}
+
+valid_wifi_ssid() {
+    val="$1"
+    len="${#val}"
+    [ "$len" -ge 1 ] && [ "$len" -le 32 ] || return 1
+    # Reject shell metacharacters, quotes, backslashes, and control characters.
+    case "$val" in
+        *[\"\'\`\$\\\;\&\|\<\>\(\)\{\}]*) return 1 ;;
+    esac
+    cleaned=$(printf '%s' "$val" | tr -cd '\040-\176')
+    [ "$cleaned" = "$val" ]
+}
+
+valid_wifi_pass() {
+    val="$1"
+    len="${#val}"
+    [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
+    cleaned=$(printf '%s' "$val" | tr -cd '\040-\176')
+    [ "$cleaned" = "$val" ]
+}
+
+valid_wss_url() {
+    case "$1" in
+        wss://?*)
+            rest="${1#wss://}"
+            case "$rest" in
+                ''|/*|*[!a-zA-Z0-9._:/?%=+-]*) return 1 ;;
+            esac
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+shred_and_remove() {
+    target="$1"
+    [ -f "$target" ] || return 0
+    size=$(wc -c <"$target" 2>/dev/null | tr -d '[:space:]' || printf '0')
+    case "$size" in
+        ''|0|*[!0-9]*) ;;
+        *) dd if=/dev/zero of="$target" bs=1 count="$size" conv=notrunc >/dev/null 2>&1 || : ;;
+    esac
+    rm -f "$target"
+}
+
+apply_firstboot_env() {
+    [ -f "$ENV_FILE" ] || return 0
+
+    fb_hostname=""
+    fb_ssid=""
+    fb_pass=""
+    fb_enable_p2p=""
+    fb_relay_url=""
+
+    # Strict key=value parser: NEVER source or eval the SD card file.
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line=$(printf '%s' "$raw_line" | tr -d '\r')
+        case "$line" in
+            ''|\#*) continue ;;
+            *=*)
+                key="${line%%=*}"
+                val=$(trim_quotes "${line#*=}")
+                case "$key" in
+                    CUNEA_HOSTNAME|HOSTNAME) fb_hostname="$val" ;;
+                    CUNEA_WIFI_SSID|WLAN_SSID) fb_ssid="$val" ;;
+                    CUNEA_WIFI_PASS|WLAN_PASS) fb_pass="$val" ;;
+                    CUNEA_ENABLE_P2P) fb_enable_p2p="$val" ;;
+                    CUNEA_RELAY_URL) fb_relay_url="$val" ;;
+                esac
+                ;;
+        esac
+    done <"$ENV_FILE"
+
+    if [ -n "$fb_hostname" ] && valid_hostname "$fb_hostname"; then
+        mkdir -p "$ROOT/etc"
+        printf '%s\n' "$fb_hostname" >"$ROOT/etc/hostname"
+        chmod 644 "$ROOT/etc/hostname"
+        if [ -f "$ROOT/etc/hosts" ]; then
+            tmp_hosts=$(mktemp "$ROOT/etc/hosts.XXXXXX")
+            awk -v h="$fb_hostname" '
+                /^127\.0\.1\.1[[:space:]]/ { print "127.0.1.1\t" h; done = 1; next }
+                { print }
+                END { if (!done) print "127.0.1.1\t" h }
+            ' "$ROOT/etc/hosts" >"$tmp_hosts"
+            chmod 644 "$tmp_hosts"
+            mv -f "$tmp_hosts" "$ROOT/etc/hosts"
+        fi
+        if [ -z "$ROOT" ] && command -v hostname >/dev/null 2>&1; then
+            hostname "$fb_hostname" 2>/dev/null || :
+        fi
+    fi
+
+    if [ -n "$fb_ssid" ] && valid_wifi_ssid "$fb_ssid"; then
+        if command -v fw_setenv >/dev/null 2>&1; then
+            fw_setenv wlanssid "$fb_ssid" >/dev/null 2>&1 || :
+            if [ -n "$fb_pass" ] && valid_wifi_pass "$fb_pass"; then
+                fw_setenv wlanpass "$fb_pass" >/dev/null 2>&1 || :
+            fi
+        fi
+    fi
+
+    if [ "$fb_enable_p2p" = "1" ]; then
+        mkdir -p "$ROOT/etc"
+        tmp_p2p=$(mktemp "$P2P_CONF_FILE.XXXXXX")
+        printf 'ENABLE_P2P=1\n' >"$tmp_p2p"
+        if [ -n "$fb_relay_url" ] && valid_wss_url "$fb_relay_url"; then
+            printf 'RELAY_URL=%s\n' "$fb_relay_url" >>"$tmp_p2p"
+        fi
+        chmod 600 "$tmp_p2p"
+        mv -f "$tmp_p2p" "$P2P_CONF_FILE"
+    fi
+
+    shred_and_remove "$ENV_FILE"
+}
+
+hide_watermarks() {
+    command -v raptorctl >/dev/null 2>&1 || return 0
+    for elem in logo camera uptime timestamp; do
+        raptorctl rod hide-element "$elem" >/dev/null 2>&1 || :
+        raptorctl config set "osd.$elem" visible false >/dev/null 2>&1 || :
+    done
+    raptorctl config save >/dev/null 2>&1 || :
+}
+
+ensure_button_hook() {
+    conf_path="$1"
+    [ -f "$conf_path" ] || return 0
+    if grep -q '/usr/sbin/cunea-pair-button' "$conf_path" 2>/dev/null; then
+        return 0
+    fi
+    tmp_conf=$(mktemp "$conf_path.XXXXXX")
+    awk '
+        /^# cunea-pair-start$/ { if (inside) exit 1; inside = 1; next }
+        /^# cunea-pair-end$/ { if (!inside) exit 1; inside = 0; next }
+        !inside { print }
+        END { if (inside) exit 1 }
+    ' "$conf_path" >"$tmp_conf"
+    cat >>"$tmp_conf" <<'BLOCK'
+# cunea-pair-start
+KEY_ENTER TIMED_FIRE 2 play /usr/share/sounds/chime_2.opus
+KEY_ENTER TIMED 2 /usr/sbin/cunea-pair-button
+# cunea-pair-end
+BLOCK
+    chmod 644 "$tmp_conf"
+    mv -f "$tmp_conf" "$conf_path"
+    if [ -z "$ROOT" ] && [ -x /etc/init.d/S15thingino-button ]; then
+        /etc/init.d/S15thingino-button restart >/dev/null 2>&1 || :
+    fi
+}
+
+ensure_mdns_service() {
+    mkdir -p "$ROOT/etc/mdns.d"
+    if [ ! -f "$MDNS_SERVICE_FILE" ]; then
+        cat >"$MDNS_SERVICE_FILE" <<'EOF'
+# Cunea Slim-Thingino camera discovery service for mdnsd
+type _cunea-eye._tcp
+port 80
+txt product=cunea-slim-thingino
+txt pairing=button-v1
+txt pair_path=/x/cunea-pair.cgi
+txt p2p_path=/x/cunea-p2p.cgi
+EOF
+        chmod 644 "$MDNS_SERVICE_FILE"
+        if [ -z "$ROOT" ] && [ -x /etc/init.d/S50mdnsd ]; then
+            /etc/init.d/S50mdnsd reload >/dev/null 2>&1 || :
+        fi
+    fi
+}
+
+write_release_metadata() {
+    mkdir -p "$ROOT/etc"
+    if [ ! -f "$RELEASE_FILE" ]; then
+        board_id="wyze_cam4_t41nq_os04d10_atbm6062s"
+        if [ -r "$ROOT/etc/os-release" ]; then
+            detected=$(sed -n 's/^IMAGE_ID=//p' "$ROOT/etc/os-release" 2>/dev/null | head -n 1 | tr -d '"')
+            [ -n "$detected" ] && board_id="$detected"
+        fi
+        cat >"$RELEASE_FILE" <<EOF
+CUNEA_FIRMWARE_NAME="Cunea Slim-Thingino"
+CUNEA_FIRMWARE_VERSION="0.1.0"
+UPSTREAM_REPO="https://github.com/themactep/thingino-firmware.git"
+UPSTREAM_COMMIT="e76c6dc"
+BOARD="$board_id"
+EOF
+        chmod 644 "$RELEASE_FILE"
+    fi
+}
+
+harden_api_key() {
+    if [ -f "$API_KEY_FILE" ]; then
+        chmod 600 "$API_KEY_FILE"
+    fi
+}
+
+run_firstboot() {
+    force="${1:-0}"
+    if [ "$force" != "1" ] && [ -f "$DONE_FILE" ]; then
+        # Still honor a freshly dropped SD firstboot env if present, then exit cleanly.
+        if [ -f "$ENV_FILE" ]; then
+            apply_firstboot_env
+        fi
+        harden_api_key
+        return 0
+    fi
+
+    apply_firstboot_env
+    hide_watermarks
+    ensure_button_hook "$ROOT/etc/thingino-button.conf"
+    ensure_button_hook "$ROOT/etc/button.conf"
+    ensure_mdns_service
+    write_release_metadata
+    harden_api_key
+
+    mkdir -p "$ROOT/etc"
+    date +%s >"$DONE_FILE"
+    chmod 644 "$DONE_FILE"
+}
+
+case "${1:-start}" in
+    start) run_firstboot 0 ;;
+    force|restart) run_firstboot 1 ;;
+    stop) : ;;
+    status)
+        if [ -f "$DONE_FILE" ]; then
+            printf 'cunea-firstboot: completed\n'
+            exit 0
+        fi
+        printf 'cunea-firstboot: pending\n'
+        exit 3
+        ;;
+    *)
+        printf 'Usage: %s {start|stop|restart|force|status}\n' "$0" >&2
+        exit 2
+        ;;
+esac
