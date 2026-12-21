@@ -379,6 +379,15 @@ test('post-build.sh hardens session.sh against cookie path traversal, hides rapt
     { encoding: 'utf8' },
   );
   assert.equal(await readFile(victim, 'utf8'), 'keep-me');
+
+  // Verify pinned PQ root public key is installed in TARGET_DIR with 0644 permissions
+  const targetPubKey = join(target, 'etc/cunea-ota-root.pub.json');
+  const pubInfo = await stat(targetPubKey);
+  assert.equal(pubInfo.mode & 0o777, 0o644);
+  assert.equal(
+    await readFile(targetPubKey, 'utf8'),
+    await readFile(join(firmwareDir, 'keys/cunea-release-root.pub.json'), 'utf8'),
+  );
 });
 
 test('make-firstboot-env.sh validates inputs and creates a 0600 env file', async (t) => {
@@ -457,6 +466,8 @@ test('cunea-ota.cgi enforces LAN + X-API-Key, serves release info, validates boa
     CUNEA_API_KEY_FILE: keyPath,
     CUNEA_RELEASE_FILE: releasePath,
     CUNEA_OS_RELEASE_FILE: osReleasePath,
+    CUNEA_OTA_PUBKEY_FILE: join(firmwareDir, 'rootfs-overlay/etc/cunea-ota-root.pub.json'),
+    CUNEA_OTA_PQC_VERIFY_CMD: join(dir, 'no-pqc-verifier'),
     CUNEA_OTA_TMPDIR: tmpStage,
     CUNEA_OTA_MIN_BYTES: '16',
     CUNEA_OTA_MAX_BYTES: '4096',
@@ -515,6 +526,12 @@ test('cunea-ota.cgi enforces LAN + X-API-Key, serves release info, validates boa
       version: '0.1.0',
       upstreamCommit: 'e76c6dc',
       otaReady: true,
+      pqSigning: {
+        algorithm: 'hybrid-ed25519-ml-dsa-65',
+        pinnedKeyId: 'cunea-pq-3f5d64479f4cf5a9',
+        onDeviceVerifier: false,
+        antiRollback: true,
+      },
     });
   }
 
@@ -610,6 +627,27 @@ test('cunea-ota.cgi enforces LAN + X-API-Key, serves release info, validates boa
     assert.deepEqual(leftover, [], `Expected temp files cleaned up, found: ${leftover.join(', ')}`);
   }
 
+  // 8b. Reject malformed base64 PQ signature headers even without on-device verifier (400)
+  for (const badHeader of [
+    { HTTP_X_CUNEA_SIG_ED25519: 'not!valid@base64$(id)' },
+    { HTTP_X_CUNEA_SIG_MLDSA65: 'bad===padding' },
+  ] as Record<string, string>[]) {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        ...badHeader,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${payloadSha}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+      },
+      payload,
+    );
+    assert.equal(parseCgi(stdout).statusCode, 400);
+  }
+
   // Flasher must NEVER have been invoked by any rejected request
   await assert.rejects(stat(flashMarker), { code: 'ENOENT' });
 
@@ -635,6 +673,7 @@ test('cunea-ota.cgi enforces LAN + X-API-Key, serves release info, validates boa
       board,
       sha256: payloadSha,
       bytes: payload.length,
+      pqVerified: false,
     });
 
     const recorded = (await waitForFile(flashMarker)).trim();
@@ -642,6 +681,247 @@ test('cunea-ota.cgi enforces LAN + X-API-Key, serves release info, validates boa
     assert(stagedPath?.startsWith(join(tmpStage, 'cunea-ota.')), `Unexpected staged path: ${stagedPath}`);
     assert.equal(recordedBytes, String(payload.length));
     assert.equal(recordedDigest, payloadSha);
+  }
+});
+
+test('cunea-ota.cgi reports pqSigning metadata, enforces semver anti-rollback, and verifies hybrid Ed25519 + ML-DSA-65 signatures on-device', async (t) => {
+  const dir = await scratch(t, 'cunea-ota-pqc-test-');
+  const tmpStage = join(dir, 'stage');
+  await mkdir(tmpStage, { recursive: true });
+
+  const cgi = join(firmwareDir, 'rootfs-overlay/var/www/x/cunea-ota.cgi');
+  const pqcSignScript = join(firmwareDir, 'scripts/pqc-sign.mjs');
+  const keyPath = join(dir, 'thingino-api.key');
+  const releasePath = join(dir, 'cunea-release');
+  const flashMarker = join(dir, 'flasher-invoked.txt');
+  const mockFlasher = join(dir, 'mock-flasher.sh');
+  const pqcVerifierWrapper = join(dir, 'cunea-pqc-verify');
+  const privKeyPath = join(dir, 'test-root.priv.json');
+  const pubKeyPath = join(dir, 'test-root.pub.json');
+
+  const validKey = 'c'.repeat(64);
+  const board = 'wyze_cam4_t41nq_os04d10_atbm6062s';
+  const filename = `cunea-slim-${board}.bin`;
+  const fwFilePath = join(dir, filename);
+  const sigFilePath = `${fwFilePath}.cuneasig.json`;
+
+  await writeFile(keyPath, `${validKey}\n`, { mode: 0o600 });
+  await writeFile(
+    releasePath,
+    [
+      'CUNEA_FIRMWARE_NAME="Cunea Slim-Thingino"',
+      'CUNEA_FIRMWARE_VERSION="0.7.1"',
+      'UPSTREAM_COMMIT="e76c6dc"',
+      `BOARD="${board}"`,
+    ].join('\n') + '\n',
+    { mode: 0o644 },
+  );
+  await writeFile(
+    mockFlasher,
+    `#!/bin/sh\nset -eu\nprintf '%s\\n' "$1" > "${flashMarker}"\n`,
+    { mode: 0o755 },
+  );
+  await writeFile(
+    pqcVerifierWrapper,
+    `#!/bin/sh\nexec "${process.execPath}" "${pqcSignScript}" "$@"\n`,
+    { mode: 0o755 },
+  );
+
+  // Generate a fresh hybrid Ed25519 + NIST FIPS 204 ML-DSA-65 test keypair
+  const keygenOut = await run(
+    process.execPath,
+    [pqcSignScript, 'keygen', '--out', privKeyPath, '--pub-out', pubKeyPath, '--label', 'test-pq-root'],
+    { encoding: 'utf8' },
+  );
+  const keygenInfo = JSON.parse(keygenOut.stdout) as { keyId: string };
+  assert.match(keygenInfo.keyId, /^cunea-pq-[0-9a-f]{16}$/);
+
+  // Create and sign a v0.8.0 firmware image
+  const payload = Buffer.from('CUNEA-SLIM-THINGINO-PQ-SIGNED-FIRMWARE-IMAGE-V080-0123456789');
+  await writeFile(fwFilePath, payload);
+  await run(
+    process.execPath,
+    [
+      pqcSignScript,
+      'sign',
+      '--file',
+      fwFilePath,
+      '--board',
+      board,
+      '--version',
+      'v0.8.0',
+      '--key',
+      privKeyPath,
+      '--out',
+      sigFilePath,
+    ],
+    { encoding: 'utf8' },
+  );
+  const manifest = JSON.parse(await readFile(sigFilePath, 'utf8')) as {
+    keyId: string;
+    version: string;
+    filename: string;
+    sha256: string;
+    signatures: { ed25519: string; mlDsa65: string };
+  };
+
+  const baseEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    CUNEA_API_KEY_FILE: keyPath,
+    CUNEA_RELEASE_FILE: releasePath,
+    CUNEA_OTA_PUBKEY_FILE: pubKeyPath,
+    CUNEA_OTA_PQC_VERIFY_CMD: pqcVerifierWrapper,
+    CUNEA_OTA_TMPDIR: tmpStage,
+    CUNEA_OTA_MIN_BYTES: '16',
+    CUNEA_OTA_MAX_BYTES: '4096',
+    CUNEA_OTA_FLASH_CMD: mockFlasher,
+  };
+
+  // 1. GET ?info=1 reports pqSigning metadata with pinnedKeyId and onDeviceVerifier: true
+  {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      REMOTE_ADDR: '192.168.1.9',
+      HTTP_X_API_KEY: validKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.pqSigning, {
+      algorithm: 'hybrid-ed25519-ml-dsa-65',
+      pinnedKeyId: keygenInfo.keyId,
+      onDeviceVerifier: true,
+      antiRollback: true,
+    });
+  }
+
+  // 1b. GET ?info=1 reports pinnedKeyId: "none" when pubkey file is missing
+  {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      CUNEA_OTA_PUBKEY_FILE: join(dir, 'missing-pub.json'),
+      REMOTE_ADDR: '192.168.1.9',
+      HTTP_X_API_KEY: validKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.pqSigning, {
+      algorithm: 'hybrid-ed25519-ml-dsa-65',
+      pinnedKeyId: 'none',
+      onDeviceVerifier: true,
+      antiRollback: true,
+    });
+  }
+
+  // 2. Reject semver rollback (v0.6.0 on a 0.7.1 camera -> 409 Conflict)
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${manifest.sha256}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+        HTTP_X_CUNEA_VERSION: 'v0.6.0',
+        HTTP_X_CUNEA_KEY_ID: manifest.keyId,
+        HTTP_X_CUNEA_FILENAME: manifest.filename,
+        HTTP_X_CUNEA_SIG_ED25519: manifest.signatures.ed25519,
+        HTTP_X_CUNEA_SIG_MLDSA65: manifest.signatures.mlDsa65,
+      },
+      payload,
+    );
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 409);
+    assert.match(String(res.json.error), /Rollback rejected/i);
+  }
+
+  // 3. Reject missing PQ headers when on-device verifier is present (403 Forbidden)
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${manifest.sha256}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+      },
+      payload,
+    );
+    assert.equal(parseCgi(stdout).statusCode, 403);
+  }
+
+  // 4. Reject tampered ML-DSA-65 PQ signature (403 Forbidden, no flasher invoked, temp files cleaned up)
+  {
+    const orig = manifest.signatures.mlDsa65;
+    const tamperedPqSig = (orig[0] === 'A' ? 'B' : 'A') + orig.slice(1);
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${manifest.sha256}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+        HTTP_X_CUNEA_VERSION: manifest.version,
+        HTTP_X_CUNEA_KEY_ID: manifest.keyId,
+        HTTP_X_CUNEA_FILENAME: manifest.filename,
+        HTTP_X_CUNEA_SIG_ED25519: manifest.signatures.ed25519,
+        HTTP_X_CUNEA_SIG_MLDSA65: tamperedPqSig,
+      },
+      payload,
+    );
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.json.error, 'Post-quantum hybrid signature verification failed; staged firmware deleted.');
+    const leftover = (await readdir(tmpStage)).filter((f) => f.startsWith('cunea-ota'));
+    assert.deepEqual(leftover, [], `Expected staged files cleaned up, found: ${leftover.join(', ')}`);
+  }
+
+  // Flasher must NEVER have been invoked by any rejected request
+  await assert.rejects(stat(flashMarker), { code: 'ENOENT' });
+
+  // 5. Valid hybrid Ed25519 + ML-DSA-65 signature -> 202 Accepted (pqVerified: true) and flasher invoked
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: 'fe80::1234',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${manifest.sha256}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+        HTTP_X_CUNEA_VERSION: manifest.version,
+        HTTP_X_CUNEA_KEY_ID: manifest.keyId,
+        HTTP_X_CUNEA_FILENAME: manifest.filename,
+        HTTP_X_CUNEA_SIG_ED25519: manifest.signatures.ed25519,
+        HTTP_X_CUNEA_SIG_MLDSA65: manifest.signatures.mlDsa65,
+      },
+      payload,
+    );
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 202);
+    assert.deepEqual(res.json, {
+      ok: true,
+      status: 'flashing',
+      board,
+      sha256: manifest.sha256,
+      bytes: payload.length,
+      pqVerified: true,
+    });
+
+    const stagedPath = (await waitForFile(flashMarker)).trim();
+    assert(stagedPath.startsWith(join(tmpStage, 'cunea-ota.')), `Unexpected staged path: ${stagedPath}`);
+    const leftoverSigs = (await readdir(tmpStage)).filter((f) => f.startsWith('cunea-ota-sig.'));
+    assert.deepEqual(leftoverSigs, [], `Expected temp sig manifests cleaned up, found: ${leftoverSigs.join(', ')}`);
   }
 });
 

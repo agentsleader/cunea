@@ -72,6 +72,11 @@ verify-overlay:
 			printf 'ERROR: BusyBox long option in %s\n' "$$init" >&2; exit 1; \
 		fi; \
 	done; \
+	printf '==> Checking Post-Quantum firmware signing script and pinned root public key...\n'; \
+	node --check scripts/pqc-sign.mjs; \
+	[ -f keys/cunea-release-root.pub.json ] || { printf 'ERROR: Missing keys/cunea-release-root.pub.json\n' >&2; exit 1; }; \
+	[ -f rootfs-overlay/etc/cunea-ota-root.pub.json ] || { printf 'ERROR: Missing rootfs-overlay/etc/cunea-ota-root.pub.json\n' >&2; exit 1; }; \
+	cmp -s keys/cunea-release-root.pub.json rootfs-overlay/etc/cunea-ota-root.pub.json || { printf 'ERROR: Pinned PQ root key mismatch between keys/cunea-release-root.pub.json and rootfs-overlay/etc/cunea-ota-root.pub.json\n' >&2; exit 1; }; \
 	printf 'Overlay verification passed.\n'
 
 fetch-upstream:

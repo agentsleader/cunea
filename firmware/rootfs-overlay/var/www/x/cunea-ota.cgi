@@ -5,16 +5,22 @@ umask 077
 key_file="${CUNEA_API_KEY_FILE:-/etc/thingino-api.key}"
 release_file="${CUNEA_RELEASE_FILE:-/etc/cunea-release}"
 os_release_file="${CUNEA_OS_RELEASE_FILE:-/etc/os-release}"
+pubkey_file="${CUNEA_OTA_PUBKEY_FILE:-/etc/cunea-ota-root.pub.json}"
+pqc_verify_cmd="${CUNEA_OTA_PQC_VERIFY_CMD:-/usr/bin/cunea-pqc-verify}"
 tmp_dir="${CUNEA_OTA_TMPDIR:-/tmp}"
 min_bytes="${CUNEA_OTA_MIN_BYTES:-1048576}"
 max_bytes="${CUNEA_OTA_MAX_BYTES:-16777216}"
 
 tmp_fw=
+tmp_sig=
 lock_dir="$tmp_dir/cunea-ota.lock"
 cleanup_tmp=0
 cleanup_lock=0
 
 cleanup() {
+    if [ -n "$tmp_sig" ]; then
+        rm -f "$tmp_sig"
+    fi
     if [ "$cleanup_tmp" -eq 1 ] && [ -n "$tmp_fw" ]; then
         rm -f "$tmp_fw"
     fi
@@ -94,6 +100,128 @@ valid_board_token() {
         ''|*[!a-zA-Z0-9._-]*) return 1 ;;
     esac
     [ "${#1}" -le 128 ]
+}
+
+valid_key_id() {
+    case "$1" in
+        ''|*[!a-zA-Z0-9._-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 128 ]
+}
+
+valid_filename() {
+    case "$1" in
+        ''|.|..|*[!a-zA-Z0-9._-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 255 ]
+}
+
+valid_base64() {
+    b64="$1"
+    max_len="$2"
+    [ -n "$b64" ] && [ "${#b64}" -le "$max_len" ] || return 1
+    case "$b64" in
+        =*|*[!A-Za-z0-9+/=]*|*=*[!=]*|*===*) return 1 ;;
+    esac
+    [ $(( ${#b64} % 4 )) -ne 1 ]
+}
+
+valid_semver() {
+    sv="$1"
+    [ -n "$sv" ] && [ "${#sv}" -le 64 ] || return 1
+    case "$sv" in
+        v*) sv="${sv#v}" ;;
+    esac
+    case "$sv" in
+        *-*)
+            sv_core="${sv%%-*}"
+            sv_pre="${sv#*-}"
+            case "$sv_pre" in
+                ''|*[!0-9A-Za-z.-]*) return 1 ;;
+            esac
+            ;;
+        *)
+            sv_core="$sv"
+            ;;
+    esac
+    case "$sv_core" in
+        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    set -f
+    IFS=.
+    set -- $sv_core
+    unset IFS
+    set +f
+    [ "$#" -eq 3 ] || return 1
+    for sv_part do
+        case "$sv_part" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "${#sv_part}" -le 9 ] || return 1
+    done
+    return 0
+}
+
+strip_leading_zeros() {
+    z="$1"
+    while [ "${#z}" -gt 1 ]; do
+        case "$z" in
+            0*) z="${z#0}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "$z"
+}
+
+semver_lt() {
+    a_core="${1#v}"
+    a_core="${a_core%%-*}"
+    b_core="${2#v}"
+    b_core="${b_core%%-*}"
+    set -f
+    IFS=.
+    set -- $a_core
+    a1=$(strip_leading_zeros "$1")
+    a2=$(strip_leading_zeros "$2")
+    a3=$(strip_leading_zeros "$3")
+    set -- $b_core
+    b1=$(strip_leading_zeros "$1")
+    b2=$(strip_leading_zeros "$2")
+    b3=$(strip_leading_zeros "$3")
+    unset IFS
+    set +f
+    if [ "$a1" -ne "$b1" ]; then
+        [ "$a1" -lt "$b1" ]
+        return $?
+    fi
+    if [ "$a2" -ne "$b2" ]; then
+        [ "$a2" -lt "$b2" ]
+        return $?
+    fi
+    [ "$a3" -lt "$b3" ]
+}
+
+has_pqc_verifier() {
+    [ -n "$pqc_verify_cmd" ] && [ -x "$pqc_verify_cmd" ]
+}
+
+read_pinned_key_id() {
+    [ -f "$pubkey_file" ] && [ -r "$pubkey_file" ] || { printf 'none'; return 0; }
+    kid=$(awk '
+        match($0, /"keyId"[ \t]*:[ \t]*"[A-Za-z0-9._-]+"/) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^"keyId"[ \t]*:[ \t]*"/, "", s)
+            sub(/"$/, "", s)
+            print s
+            exit
+        }
+    ' "$pubkey_file" 2>/dev/null || printf '')
+    kid=$(sanitize_json_token "$kid")
+    if [ -n "$kid" ] && [ "${#kid}" -le 128 ]; then
+        printf '%s' "$kid"
+    else
+        printf 'none'
+    fi
 }
 
 sanitize_json_token() {
@@ -243,7 +371,12 @@ case "${REQUEST_METHOD:-}" in
         if has_flasher; then
             ota_ready="true"
         fi
-        respond '200 OK' "{\"supported\":true,\"board\":\"$local_board\",\"version\":\"$local_version\",\"upstreamCommit\":\"$local_commit\",\"otaReady\":$ota_ready}"
+        pinned_key_id=$(read_pinned_key_id)
+        on_device_verifier="false"
+        if has_pqc_verifier; then
+            on_device_verifier="true"
+        fi
+        respond '200 OK' "{\"supported\":true,\"board\":\"$local_board\",\"version\":\"$local_version\",\"upstreamCommit\":\"$local_commit\",\"otaReady\":$ota_ready,\"pqSigning\":{\"algorithm\":\"hybrid-ed25519-ml-dsa-65\",\"pinnedKeyId\":\"$pinned_key_id\",\"onDeviceVerifier\":$on_device_verifier,\"antiRollback\":true}}"
         ;;
     POST)
         # Reject browser cross-origin or cross-site fetches.
@@ -288,6 +421,50 @@ case "${REQUEST_METHOD:-}" in
             respond '409 Conflict' "{\"error\":\"Board mismatch; camera is $local_board, image targets $req_board.\"}"
         fi
 
+        req_version="${HTTP_X_CUNEA_VERSION:-}"
+        req_key_id="${HTTP_X_CUNEA_KEY_ID:-}"
+        req_sig_ed25519="${HTTP_X_CUNEA_SIG_ED25519:-}"
+        req_sig_mldsa65="${HTTP_X_CUNEA_SIG_MLDSA65:-}"
+        req_filename="${HTTP_X_CUNEA_FILENAME:-}"
+
+        if [ -n "$req_version" ]; then
+            valid_semver "$req_version" || respond '400 Bad Request' '{"error":"Invalid X-Cunea-Version header; expected semantic version."}'
+            if valid_semver "$local_version" && semver_lt "$req_version" "$local_version"; then
+                respond '409 Conflict' "{\"error\":\"Rollback rejected: firmware $req_version is older than installed $local_version.\"}"
+            fi
+        fi
+
+        if [ -n "$req_key_id" ]; then
+            valid_key_id "$req_key_id" || respond '400 Bad Request' '{"error":"Invalid X-Cunea-Key-Id header."}'
+        fi
+        if [ -n "$req_filename" ]; then
+            valid_filename "$req_filename" || respond '400 Bad Request' '{"error":"Invalid X-Cunea-Filename header."}'
+        fi
+        if [ -n "$req_sig_ed25519" ]; then
+            valid_base64 "$req_sig_ed25519" 256 || respond '400 Bad Request' '{"error":"Invalid X-Cunea-Sig-Ed25519 header; expected base64."}'
+        fi
+        if [ -n "$req_sig_mldsa65" ]; then
+            valid_base64 "$req_sig_mldsa65" 8192 || respond '400 Bad Request' '{"error":"Invalid X-Cunea-Sig-Mldsa65 header; expected base64."}'
+        fi
+
+        require_pqc=0
+        if has_pqc_verifier || [ "${CUNEA_OTA_REQUIRE_PQC:-0}" = "1" ]; then
+            require_pqc=1
+        fi
+
+        if [ "$require_pqc" -eq 1 ]; then
+            if [ -z "$req_version" ] || [ -z "$req_key_id" ] || [ -z "$req_filename" ] \
+                || [ -z "$req_sig_ed25519" ] || [ -z "$req_sig_mldsa65" ]; then
+                respond '403 Forbidden' '{"error":"Post-quantum hybrid signature headers are required."}'
+            fi
+            if ! has_pqc_verifier; then
+                respond '500 Internal Server Error' '{"error":"Post-quantum signature verifier is unavailable."}'
+            fi
+            if [ ! -f "$pubkey_file" ] || [ ! -r "$pubkey_file" ]; then
+                respond '500 Internal Server Error' '{"error":"Pinned post-quantum public key file is unreadable."}'
+            fi
+        fi
+
         valid_uint "$min_bytes" && valid_uint "$max_bytes" || respond '500 Internal Server Error' '{"error":"Invalid OTA size bounds configuration."}'
 
         content_length="${CONTENT_LENGTH:-}"
@@ -328,6 +505,32 @@ case "${REQUEST_METHOD:-}" in
             respond '400 Bad Request' '{"error":"SHA-256 checksum mismatch; staged firmware deleted."}'
         fi
 
+        pq_verified="false"
+        if [ "$require_pqc" -eq 1 ]; then
+            tmp_sig=$(mktemp "$tmp_dir/cunea-ota-sig.XXXXXX") || respond '500 Internal Server Error' '{"error":"Failed to create signature manifest file."}'
+            printf '{"schema":"cunea-pq-sig/v1","algorithm":"hybrid-ed25519-ml-dsa-65","keyId":"%s","board":"%s","version":"%s","filename":"%s","size":%s,"sha256":"%s","signatures":{"ed25519":"%s","mlDsa65":"%s"}}\n' \
+                "$req_key_id" "$local_board" "$req_version" "$req_filename" "$actual_bytes" "$actual_sha256" "$req_sig_ed25519" "$req_sig_mldsa65" >"$tmp_sig"
+            verify_ok=0
+            if valid_semver "$local_version"; then
+                if "$pqc_verify_cmd" verify --file "$tmp_fw" --sig "$tmp_sig" --pub "$pubkey_file" --board "$local_board" --min-version "$local_version" >/dev/null 2>&1; then
+                    verify_ok=1
+                fi
+            else
+                if "$pqc_verify_cmd" verify --file "$tmp_fw" --sig "$tmp_sig" --pub "$pubkey_file" --board "$local_board" >/dev/null 2>&1; then
+                    verify_ok=1
+                fi
+            fi
+            rm -f "$tmp_sig"
+            tmp_sig=""
+            if [ "$verify_ok" -ne 1 ]; then
+                rm -f "$tmp_fw"
+                tmp_fw=""
+                cleanup_tmp=0
+                respond '403 Forbidden' '{"error":"Post-quantum hybrid signature verification failed; staged firmware deleted."}'
+            fi
+            pq_verified="true"
+        fi
+
         ota_log="${CUNEA_OTA_LOG:-$tmp_dir/cunea-ota.log}"
         cleanup_tmp=0
         cleanup_lock=0
@@ -345,7 +548,7 @@ case "${REQUEST_METHOD:-}" in
             fi
         ) </dev/null >"$ota_log" 2>&1 &
 
-        respond '202 Accepted' "{\"ok\":true,\"status\":\"flashing\",\"board\":\"$local_board\",\"sha256\":\"$req_sha256\",\"bytes\":$actual_bytes}"
+        respond '202 Accepted' "{\"ok\":true,\"status\":\"flashing\",\"board\":\"$local_board\",\"sha256\":\"$req_sha256\",\"bytes\":$actual_bytes,\"pqVerified\":$pq_verified}"
         ;;
     *)
         respond '405 Method Not Allowed' '{"error":"Method not allowed."}'

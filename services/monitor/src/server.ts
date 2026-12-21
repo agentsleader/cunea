@@ -1619,6 +1619,7 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
           origin,
           apiKey,
           fallbackBoard: 'wyze_cam4_t41nq_os04d10_atbm6062s',
+          requirePqSignature: true,
         });
         return respond(res, 200, checked);
       }
@@ -1636,6 +1637,7 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
         origin,
         apiKey,
         fallbackBoard: 'wyze_cam4_t41nq_os04d10_atbm6062s',
+        requirePqSignature: true,
       });
       return respond(res, 200, checked);
     }
@@ -1653,6 +1655,7 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
         origin,
         apiKey,
         fallbackBoard: 'wyze_cam4_t41nq_os04d10_atbm6062s',
+        requirePqSignature: true,
       });
       return respond(res, 200, state);
     }

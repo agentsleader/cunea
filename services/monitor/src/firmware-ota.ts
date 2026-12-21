@@ -1,5 +1,19 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
+import {
+  PINNED_CUNEA_PQC_TRUST_STORE,
+  PQ_SIG_ALGORITHM,
+  PqVerificationError,
+  isPqNativeSupported,
+  parsePqSignatureManifest,
+  verifyFirmwareSignatureBuffer,
+  verifyManifestSignaturesOnly,
+} from './firmware-pqc.ts';
+import type {
+  PqFirmwareSignatureManifest,
+  PqTrustStore,
+  PqVerificationResult,
+} from './firmware-pqc.ts';
 
 export type FirmwareOtaPhase =
   | 'idle'
@@ -19,6 +33,23 @@ export type CameraOtaInfo = {
   otaReady: boolean;
 };
 
+export type FirmwareSignatureStatusValue =
+  | 'pq-verified'
+  | 'pq-present'
+  | 'unsigned'
+  | 'invalid';
+
+export type FirmwareSignatureStatus = {
+  required: boolean;
+  status: FirmwareSignatureStatusValue;
+  algorithm: typeof PQ_SIG_ALGORITHM;
+  keyId?: string;
+  label?: string;
+  ed25519Valid?: boolean;
+  mlDsa65Valid?: boolean;
+  error?: string;
+};
+
 export type FirmwareReleaseInfo = {
   board: string;
   currentVersion: string | null;
@@ -27,6 +58,9 @@ export type FirmwareReleaseInfo = {
   assetName: string;
   assetUrl: string;
   sha256Url: string | null;
+  signatureUrl: string | null;
+  signatureManifest?: PqFirmwareSignatureManifest | null;
+  signature: FirmwareSignatureStatus;
   assetSizeBytes: number;
   releaseUrl: string;
   publishedAt: string | null;
@@ -41,9 +75,12 @@ export type FirmwareOtaJobState = {
   error: string | null;
   cameraInfo: CameraOtaInfo | null;
   latestRelease: FirmwareReleaseInfo | null;
+  signature: FirmwareSignatureStatus | null;
   startedAt: string | null;
   updatedAt: string;
 };
+
+export type FirmwareOtaStatus = FirmwareOtaJobState;
 
 export type OtaFetch = typeof fetch;
 
@@ -61,6 +98,8 @@ export type CheckLatestFirmwareReleaseOptions = {
   repo?: string;
   apiBaseUrl?: string;
   fetchImpl?: OtaFetch;
+  trustStore?: PqTrustStore;
+  requirePqSignature?: boolean;
 };
 
 export type PushCameraOtaUpdateOptions = {
@@ -73,6 +112,11 @@ export type PushCameraOtaUpdateOptions = {
   minBytes?: number;
   maxBytes?: number;
   fetchImpl?: OtaFetch;
+  signatureManifest?: PqFirmwareSignatureManifest | null;
+  trustStore?: PqTrustStore;
+  minVersion?: string | null;
+  requirePqSignature?: boolean;
+  allowUnsigned?: boolean;
 };
 
 export type PushCameraOtaUpdateResult = {
@@ -81,6 +125,7 @@ export type PushCameraOtaUpdateResult = {
   board: string;
   sha256: string;
   bytes: number;
+  signature: FirmwareSignatureStatus;
 };
 
 export type CheckCameraOtaOptions = {
@@ -91,6 +136,8 @@ export type CheckCameraOtaOptions = {
   repo?: string;
   apiBaseUrl?: string;
   fetchImpl?: OtaFetch;
+  trustStore?: PqTrustStore;
+  requirePqSignature?: boolean;
 };
 
 export type InstallFirmwareOtaOptions = {
@@ -103,6 +150,9 @@ export type InstallFirmwareOtaOptions = {
   minBytes?: number;
   maxBytes?: number;
   fetchImpl?: OtaFetch;
+  trustStore?: PqTrustStore;
+  requirePqSignature?: boolean;
+  allowUnsigned?: boolean;
 };
 
 export type FirmwareOtaManagerOptions = {
@@ -116,6 +166,7 @@ export const DEFAULT_MIN_FIRMWARE_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MAX_FIRMWARE_BYTES = 16 * 1024 * 1024;
 
 const MAX_CHECKSUM_FILE_BYTES = 64 * 1024;
+const MAX_SIGNATURE_FILE_BYTES = 64 * 1024;
 const MAX_URL_LENGTH = 2_048;
 const MAX_REDIRECTS = 5;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -790,9 +841,72 @@ function isUpdateAvailable(latestVersion: string, currentVersion: string | null)
   }
 }
 
+function buildVerifiedSignatureStatus(
+  result: PqVerificationResult,
+  required: boolean,
+): FirmwareSignatureStatus {
+  return {
+    required,
+    status: 'pq-verified',
+    algorithm: PQ_SIG_ALGORITHM,
+    keyId: result.keyId,
+    label: result.label,
+    ed25519Valid: result.ed25519Valid,
+    mlDsa65Valid: result.mlDsa65Valid,
+  };
+}
+
+function buildErrorSignatureStatus(
+  error: unknown,
+  required: boolean,
+  fallbackKeyId?: string,
+): FirmwareSignatureStatus {
+  const message = errorMessage(error);
+  if (error instanceof PqVerificationError) {
+    return {
+      required,
+      status: error.code === 'SIGNATURE_REQUIRED' ? 'unsigned' : 'invalid',
+      algorithm: PQ_SIG_ALGORITHM,
+      ...(error.keyId ?? fallbackKeyId ? { keyId: error.keyId ?? fallbackKeyId } : {}),
+      ...(error.label ? { label: error.label } : {}),
+      ...(error.ed25519Valid !== undefined ? { ed25519Valid: error.ed25519Valid } : {}),
+      ...(error.mlDsa65Valid !== undefined ? { mlDsa65Valid: error.mlDsa65Valid } : {}),
+      error: message,
+    };
+  }
+  return {
+    required,
+    status: 'invalid',
+    algorithm: PQ_SIG_ALGORITHM,
+    ...(fallbackKeyId ? { keyId: fallbackKeyId } : {}),
+    error: message,
+  };
+}
+
+async function fetchSignatureManifest(
+  signatureUrl: string,
+  fetchImpl: OtaFetch,
+): Promise<PqFirmwareSignatureManifest> {
+  const response = await fetchReleaseWithValidatedRedirects(
+    signatureUrl,
+    fetchImpl,
+    { 'User-Agent': 'cunea-monitor-ota' },
+  );
+  if (!response.ok) {
+    throw new PqVerificationError(
+      `Failed to download Post-Quantum signature manifest (HTTP ${response.status}).`,
+      { code: 'SIGNATURE_DOWNLOAD_FAILED' },
+    );
+  }
+  const bytes = await readBoundedBytes(response, MAX_SIGNATURE_FILE_BYTES);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  return parsePqSignatureManifest(text);
+}
+
 /**
  * Queries GitHub Releases for the newest non-draft release containing
- * `cunea-slim-${board}.bin` and its matching `.sha256` checksum asset.
+ * `cunea-slim-${board}.bin`, its matching `.sha256` checksum asset, and
+ * its `.cuneasig.json` Post-Quantum hybrid signature manifest.
  */
 export async function checkLatestFirmwareRelease(
   board: string,
@@ -808,6 +922,8 @@ export async function checkLatestFirmwareRelease(
   const rawApiBase = (opts?.apiBaseUrl ?? DEFAULT_GITHUB_API_BASE_URL).trim().replace(/\/+$/, '');
   const apiBaseUrl = validateReleaseAssetUrl(rawApiBase).replace(/\/+$/, '');
   const fetchImpl = opts?.fetchImpl ?? fetch;
+  const trustStore = opts?.trustStore ?? PINNED_CUNEA_PQC_TRUST_STORE;
+  const pqRequired = opts?.requirePqSignature ?? true;
 
   const url = `${apiBaseUrl}/repos/${repo}/releases?per_page=5`;
   const response = await fetchReleaseWithValidatedRedirects(url, fetchImpl, {
@@ -826,6 +942,7 @@ export async function checkLatestFirmwareRelease(
 
   const targetAssetName = `cunea-slim-${validBoard}.bin`;
   const exactShaName = `${targetAssetName}.sha256`;
+  const exactSigName = `${targetAssetName}.cuneasig.json`;
   const normalizedCurrent = optionalString(currentVersion);
 
   for (const item of payload) {
@@ -858,6 +975,15 @@ export async function checkLatestFirmwareRelease(
       }
     }
 
+    const sigAsset = assets.find((asset) => asset.name === exactSigName);
+    let signatureUrl: string | null = null;
+    if (sigAsset) {
+      const rawSigUrl = optionalString(sigAsset.browser_download_url);
+      if (rawSigUrl) {
+        signatureUrl = validateReleaseAssetUrl(rawSigUrl);
+      }
+    }
+
     const latestVersion = optionalString(item.tag_name) ?? optionalString(item.name);
     if (!latestVersion) continue;
 
@@ -871,6 +997,42 @@ export async function checkLatestFirmwareRelease(
         ? binAsset.size
         : 0;
 
+    let signatureManifest: PqFirmwareSignatureManifest | null = null;
+    let signature: FirmwareSignatureStatus;
+
+    if (!signatureUrl) {
+      signature = {
+        required: pqRequired,
+        status: 'unsigned',
+        algorithm: PQ_SIG_ALGORITHM,
+        error: `Release ${latestVersion} is missing ${exactSigName}.`,
+      };
+    } else {
+      try {
+        signatureManifest = await fetchSignatureManifest(signatureUrl, fetchImpl);
+        if (!isPqNativeSupported()) {
+          signature = {
+            required: pqRequired,
+            status: 'pq-present',
+            algorithm: PQ_SIG_ALGORITHM,
+            keyId: signatureManifest.keyId,
+          };
+        } else {
+          const verifiedManifest = verifyManifestSignaturesOnly({
+            manifest: signatureManifest,
+            trustStore,
+            expectedBoard: validBoard,
+            expectedFilename: targetAssetName,
+            expectedVersion: latestVersion,
+            minVersion: normalizedCurrent ?? undefined,
+          });
+          signature = buildVerifiedSignatureStatus(verifiedManifest, pqRequired);
+        }
+      } catch (error) {
+        signature = buildErrorSignatureStatus(error, pqRequired, signatureManifest?.keyId);
+      }
+    }
+
     return {
       board: validBoard,
       currentVersion: normalizedCurrent,
@@ -879,6 +1041,9 @@ export async function checkLatestFirmwareRelease(
       assetName: targetAssetName,
       assetUrl,
       sha256Url,
+      signatureUrl,
+      signatureManifest,
+      signature,
       assetSizeBytes,
       releaseUrl,
       publishedAt: optionalString(item.published_at),
@@ -890,8 +1055,10 @@ export async function checkLatestFirmwareRelease(
 }
 
 /**
- * Verifies the firmware binary locally and streams it via raw POST to
- * `${origin}/x/cunea-ota.cgi?sha256=${sha256}&board=${board}` with `X-API-Key`.
+ * Verifies the firmware binary locally (size bounds, board match, SHA-256, and
+ * Post-Quantum hybrid Ed25519 + ML-DSA-65 signature unless explicitly allowed unsigned)
+ * and streams it via raw POST to `${origin}/x/cunea-ota.cgi?sha256=${sha256}&board=${board}`
+ * with `X-API-Key` and forwarded PQ signature headers.
  */
 export async function pushCameraOtaUpdate(
   opts: PushCameraOtaUpdateOptions,
@@ -902,6 +1069,9 @@ export async function pushCameraOtaUpdate(
   }
 
   const board = validateBoardName(opts.board);
+  const pqRequired = opts.allowUnsigned === true ? false : (opts.requirePqSignature ?? true);
+  const trustStore = opts.trustStore ?? PINNED_CUNEA_PQC_TRUST_STORE;
+
   const verified = verifyFirmwareImage(
     opts.firmwareBytes,
     opts.expectedSha256,
@@ -913,6 +1083,32 @@ export async function pushCameraOtaUpdate(
     },
   );
 
+  let pqResult: PqVerificationResult | null = null;
+  let signatureStatus: FirmwareSignatureStatus;
+
+  if (opts.signatureManifest) {
+    pqResult = verifyFirmwareSignatureBuffer({
+      buffer: opts.firmwareBytes,
+      manifest: opts.signatureManifest,
+      trustStore,
+      expectedBoard: board,
+      expectedFilename: opts.assetName,
+      minVersion: opts.minVersion ?? undefined,
+    });
+    signatureStatus = buildVerifiedSignatureStatus(pqResult, pqRequired);
+  } else if (pqRequired) {
+    throw new PqVerificationError(
+      'Post-Quantum firmware signature manifest (.cuneasig.json) is required before flashing.',
+      { code: 'SIGNATURE_REQUIRED' },
+    );
+  } else {
+    signatureStatus = {
+      required: false,
+      status: 'unsigned',
+      algorithm: PQ_SIG_ALGORITHM,
+    };
+  }
+
   const fetchImpl = opts.fetchImpl ?? fetch;
   const uploadUrl =
     `${normalizedOrigin}/x/cunea-ota.cgi?sha256=${verified.sha256}&board=${encodeURIComponent(board)}`;
@@ -920,14 +1116,24 @@ export async function pushCameraOtaUpdate(
   const body = new Uint8Array(opts.firmwareBytes.byteLength);
   body.set(opts.firmwareBytes);
 
+  const headers: Record<string, string> = {
+    'X-API-Key': opts.apiKey.trim(),
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(verified.bytes),
+    Accept: 'application/json',
+  };
+
+  if (opts.signatureManifest && pqResult) {
+    headers['X-Cunea-Sig-Ed25519'] = opts.signatureManifest.signatures.ed25519;
+    headers['X-Cunea-Sig-MLDSA65'] = opts.signatureManifest.signatures.mlDsa65;
+    headers['X-Cunea-Key-Id'] = pqResult.keyId;
+    headers['X-Cunea-Version'] = pqResult.version;
+    headers['X-Cunea-Filename'] = pqResult.filename;
+  }
+
   const response = await fetchImpl(uploadUrl, {
     method: 'POST',
-    headers: {
-      'X-API-Key': opts.apiKey.trim(),
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(verified.bytes),
-      Accept: 'application/json',
-    },
+    headers,
     body,
     redirect: 'manual',
   });
@@ -962,6 +1168,7 @@ export async function pushCameraOtaUpdate(
     board,
     sha256: verified.sha256,
     bytes: verified.bytes,
+    signature: signatureStatus,
   };
 }
 
@@ -988,7 +1195,21 @@ export class FirmwareOtaManager {
     return {
       ...state,
       cameraInfo: state.cameraInfo ? { ...state.cameraInfo } : null,
-      latestRelease: state.latestRelease ? { ...state.latestRelease } : null,
+      latestRelease: state.latestRelease
+        ? {
+            ...state.latestRelease,
+            signature: { ...state.latestRelease.signature },
+            ...(state.latestRelease.signatureManifest
+              ? {
+                  signatureManifest: {
+                    ...state.latestRelease.signatureManifest,
+                    signatures: { ...state.latestRelease.signatureManifest.signatures },
+                  },
+                }
+              : {}),
+          }
+        : null,
+      signature: state.signature ? { ...state.signature } : null,
     };
   }
 
@@ -1001,6 +1222,7 @@ export class FirmwareOtaManager {
       error: null,
       cameraInfo: null,
       latestRelease: null,
+      signature: null,
       startedAt: null,
       updatedAt: this.#nowIso(),
     };
@@ -1029,6 +1251,7 @@ export class FirmwareOtaManager {
       error: null,
       cameraInfo: null,
       latestRelease: null,
+      signature: null,
       startedAt: null,
       updatedAt: this.#nowIso(),
     };
@@ -1065,6 +1288,8 @@ export class FirmwareOtaManager {
             repo: opts.repo,
             apiBaseUrl: opts.apiBaseUrl,
             fetchImpl: opts.fetchImpl,
+            trustStore: opts.trustStore,
+            requirePqSignature: opts.requirePqSignature,
           });
         }
         return this.#setState(cameraId, {
@@ -1074,6 +1299,7 @@ export class FirmwareOtaManager {
           error: null,
           cameraInfo,
           latestRelease,
+          signature: latestRelease?.signature ?? null,
         });
       }
 
@@ -1085,6 +1311,7 @@ export class FirmwareOtaManager {
           error: 'Camera did not report a board identifier.',
           cameraInfo,
           latestRelease: null,
+          signature: null,
         });
       }
 
@@ -1102,6 +1329,8 @@ export class FirmwareOtaManager {
           repo: opts.repo,
           apiBaseUrl: opts.apiBaseUrl,
           fetchImpl: opts.fetchImpl,
+          trustStore: opts.trustStore,
+          requirePqSignature: opts.requirePqSignature,
         },
       );
 
@@ -1113,6 +1342,7 @@ export class FirmwareOtaManager {
           error: null,
           cameraInfo,
           latestRelease: null,
+          signature: null,
         });
       }
 
@@ -1124,6 +1354,7 @@ export class FirmwareOtaManager {
           error: null,
           cameraInfo,
           latestRelease,
+          signature: latestRelease.signature,
         });
       }
 
@@ -1134,6 +1365,7 @@ export class FirmwareOtaManager {
         error: null,
         cameraInfo,
         latestRelease,
+        signature: latestRelease.signature,
       });
     } catch (error) {
       const msg = errorMessage(error);
@@ -1157,6 +1389,8 @@ export class FirmwareOtaManager {
     const startedAt = this.#nowIso();
     const fetchImpl = opts.fetchImpl ?? fetch;
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_FIRMWARE_BYTES;
+    const pqRequired = opts.allowUnsigned === true ? false : (opts.requirePqSignature ?? true);
+    const trustStore = opts.trustStore ?? PINNED_CUNEA_PQC_TRUST_STORE;
 
     try {
       this.#setState(cameraId, {
@@ -1197,50 +1431,114 @@ export class FirmwareOtaManager {
         repo: opts.repo,
         apiBaseUrl: opts.apiBaseUrl,
         fetchImpl,
+        trustStore,
+        requirePqSignature: pqRequired,
       });
 
       this.#setState(cameraId, {
         latestRelease,
+        signature: latestRelease?.signature ?? null,
       });
 
       if (!latestRelease) {
         throw new Error(`No published firmware release found for board ${board}.`);
       }
 
-      if (!latestRelease.updateAvailable) {
+      if (cameraInfo.version) {
+        const cmp = compareSemver(latestRelease.latestVersion, cameraInfo.version);
+        if (cmp < 0) {
+          throw new PqVerificationError(
+            `Rollback rejected: release ${latestRelease.latestVersion} is older than installed firmware ${cameraInfo.version}.`,
+            {
+              code: 'ROLLBACK_REJECTED',
+              keyId: latestRelease.signature.keyId,
+              label: latestRelease.signature.label,
+            },
+          );
+        }
+        if (cmp === 0) {
+          return this.#setState(cameraId, {
+            phase: 'up_to_date',
+            progressPct: 100,
+            message: `Camera is already up to date (${cameraInfo.version}).`,
+            error: null,
+            cameraInfo,
+            latestRelease,
+            signature: latestRelease.signature,
+          });
+        }
+      } else if (!latestRelease.updateAvailable) {
         return this.#setState(cameraId, {
           phase: 'up_to_date',
           progressPct: 100,
-          message: `Camera is already up to date (${cameraInfo.version ?? latestRelease.latestVersion}).`,
+          message: `Camera is already up to date (${latestRelease.latestVersion}).`,
           error: null,
           cameraInfo,
           latestRelease,
+          signature: latestRelease.signature,
         });
       }
 
-      if (!latestRelease.sha256Url) {
+      let signatureManifest: PqFirmwareSignatureManifest | null = null;
+      if (latestRelease.signatureUrl) {
+        this.#setState(cameraId, {
+          phase: 'downloading',
+          progressPct: 20,
+          message: `Downloading Post-Quantum signature manifest for ${latestRelease.assetName}...`,
+        });
+
+        signatureManifest = await fetchSignatureManifest(latestRelease.signatureUrl, fetchImpl);
+        const manifestCheck = verifyManifestSignaturesOnly({
+          manifest: signatureManifest,
+          trustStore,
+          expectedBoard: board,
+          expectedFilename: latestRelease.assetName,
+          expectedVersion: latestRelease.latestVersion,
+          minVersion: cameraInfo.version ?? undefined,
+        });
+        this.#setState(cameraId, {
+          signature: buildVerifiedSignatureStatus(manifestCheck, pqRequired),
+        });
+      } else if (pqRequired) {
+        throw new PqVerificationError(
+          `Release ${latestRelease.latestVersion} is missing a Post-Quantum signature manifest (${latestRelease.assetName}.cuneasig.json).`,
+          { code: 'SIGNATURE_REQUIRED' },
+        );
+      }
+
+      let expectedSha256: string;
+      if (latestRelease.sha256Url) {
+        this.#setState(cameraId, {
+          phase: 'downloading',
+          progressPct: 25,
+          message: `Downloading checksum for ${latestRelease.assetName}...`,
+        });
+
+        const shaResponse = await fetchReleaseWithValidatedRedirects(
+          latestRelease.sha256Url,
+          fetchImpl,
+          { 'User-Agent': 'cunea-monitor-ota' },
+        );
+        if (!shaResponse.ok) {
+          throw new Error(`Failed to download SHA-256 checksum (HTTP ${shaResponse.status}).`);
+        }
+        const shaBytes = await readBoundedBytes(shaResponse, MAX_CHECKSUM_FILE_BYTES);
+        const shaText = new TextDecoder('utf-8', { fatal: true }).decode(shaBytes);
+        expectedSha256 = parseSha256File(shaText, latestRelease.assetName);
+
+        if (signatureManifest && expectedSha256 !== signatureManifest.sha256.toLowerCase()) {
+          throw new PqVerificationError(
+            `Checksum mismatch between .sha256 (${expectedSha256}) and Post-Quantum manifest (${signatureManifest.sha256}).`,
+            { code: 'SHA256_MISMATCH', keyId: signatureManifest.keyId },
+          );
+        }
+      } else if (signatureManifest) {
+        expectedSha256 = signatureManifest.sha256.toLowerCase();
+      } else {
         throw new Error(
           `Release ${latestRelease.latestVersion} is missing a SHA-256 checksum asset.`,
         );
       }
-
-      this.#setState(cameraId, {
-        phase: 'downloading',
-        progressPct: 25,
-        message: `Downloading checksum for ${latestRelease.assetName}...`,
-      });
-
-      const shaResponse = await fetchReleaseWithValidatedRedirects(
-        latestRelease.sha256Url,
-        fetchImpl,
-        { 'User-Agent': 'cunea-monitor-ota' },
-      );
-      if (!shaResponse.ok) {
-        throw new Error(`Failed to download SHA-256 checksum (HTTP ${shaResponse.status}).`);
-      }
-      const shaBytes = await readBoundedBytes(shaResponse, MAX_CHECKSUM_FILE_BYTES);
-      const shaText = new TextDecoder('utf-8', { fatal: true }).decode(shaBytes);
-      const expectedSha256 = parseSha256File(shaText, latestRelease.assetName);
 
       this.#setState(cameraId, {
         phase: 'downloading',
@@ -1276,7 +1574,9 @@ export class FirmwareOtaManager {
       this.#setState(cameraId, {
         phase: 'verifying',
         progressPct: 70,
-        message: `Verifying SHA-256 checksum and board match for ${board}...`,
+        message: signatureManifest
+          ? `Verifying SHA-256 and Post-Quantum hybrid signature (Ed25519 + ML-DSA-65) for ${board}...`
+          : `Verifying SHA-256 checksum and board match for ${board}...`,
       });
 
       const verified = verifyFirmwareImage(
@@ -1289,6 +1589,32 @@ export class FirmwareOtaManager {
           maxBytes: opts.maxBytes,
         },
       );
+
+      let verifiedSignatureStatus: FirmwareSignatureStatus;
+      if (signatureManifest) {
+        const pqVerified = verifyFirmwareSignatureBuffer({
+          buffer: firmwareBytes,
+          manifest: signatureManifest,
+          trustStore,
+          expectedBoard: board,
+          expectedFilename: latestRelease.assetName,
+          expectedVersion: latestRelease.latestVersion,
+          minVersion: cameraInfo.version ?? undefined,
+        });
+        verifiedSignatureStatus = buildVerifiedSignatureStatus(pqVerified, pqRequired);
+        this.#setState(cameraId, { signature: verifiedSignatureStatus });
+      } else if (pqRequired) {
+        throw new PqVerificationError(
+          'Post-Quantum firmware signature manifest (.cuneasig.json) is required before flashing.',
+          { code: 'SIGNATURE_REQUIRED' },
+        );
+      } else {
+        verifiedSignatureStatus = {
+          required: false,
+          status: 'unsigned',
+          algorithm: PQ_SIG_ALGORITHM,
+        };
+      }
 
       this.#setState(cameraId, {
         phase: 'uploading',
@@ -1306,6 +1632,11 @@ export class FirmwareOtaManager {
         minBytes: opts.minBytes,
         maxBytes: opts.maxBytes,
         fetchImpl,
+        signatureManifest,
+        trustStore,
+        minVersion: cameraInfo.version ?? undefined,
+        requirePqSignature: pqRequired,
+        allowUnsigned: opts.allowUnsigned,
       });
 
       return this.#setState(cameraId, {
@@ -1315,14 +1646,19 @@ export class FirmwareOtaManager {
         error: null,
         cameraInfo,
         latestRelease,
+        signature: pushResult.signature ?? verifiedSignatureStatus,
       });
     } catch (error) {
       const msg = errorMessage(error);
-      return this.#setState(cameraId, {
+      const patch: Partial<FirmwareOtaJobState> = {
         phase: 'error',
         message: `Firmware update failed: ${msg}`,
         error: msg,
-      });
+      };
+      if (error instanceof PqVerificationError) {
+        patch.signature = buildErrorSignatureStatus(error, pqRequired);
+      }
+      return this.#setState(cameraId, patch);
     } finally {
       this.#activeJobs.delete(cameraId);
     }

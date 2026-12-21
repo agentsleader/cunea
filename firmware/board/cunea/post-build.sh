@@ -48,7 +48,8 @@ done
 
 for cfg_rel in \
     etc/mdns.d/cunea-eye.service \
-    etc/cunea-release; do
+    etc/cunea-release \
+    etc/cunea-ota-root.pub.json; do
     if [ -f "$TARGET_DIR/$cfg_rel" ]; then
         chmod 644 "$TARGET_DIR/$cfg_rel"
     fi
@@ -57,6 +58,18 @@ done
 if [ -f "$TARGET_DIR/etc/thingino-api.key" ]; then
     chmod 600 "$TARGET_DIR/etc/thingino-api.key"
 fi
+
+# Ensure pinned Post-Quantum root public key exists in TARGET_DIR with 0644 mode.
+mkdir -p "$TARGET_DIR/etc"
+if [ ! -f "$TARGET_DIR/etc/cunea-ota-root.pub.json" ]; then
+    if [ -f "$FIRMWARE_DIR/keys/cunea-release-root.pub.json" ]; then
+        cp -f "$FIRMWARE_DIR/keys/cunea-release-root.pub.json" "$TARGET_DIR/etc/cunea-ota-root.pub.json"
+    else
+        printf 'ERROR: Missing pinned PQ root public key: %s/keys/cunea-release-root.pub.json\n' "$FIRMWARE_DIR" >&2
+        exit 1
+    fi
+fi
+chmod 644 "$TARGET_DIR/etc/cunea-ota-root.pub.json"
 
 # 2. Wire 2-second physical button pairing while preserving factory reset holds.
 wire_button_conf() {

@@ -25,6 +25,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   verify-overlay:
@@ -155,6 +157,51 @@ jobs:
           sha256sum "cunea-slim-${{ matrix.board }}.bin" > "cunea-slim-${{ matrix.board }}.bin.sha256"
           ls -lh
 
+      - name: Setup Node.js 24 for Post-Quantum signing
+        if: env.SKIP != '1'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Sign firmware with Hybrid Ed25519 + ML-DSA-65
+        if: env.SKIP != '1'
+        env:
+          CUNEA_PQC_SIGNING_KEY_JSON: ${{ secrets.CUNEA_PQC_SIGNING_KEY_JSON }}
+          BOARD: ${{ matrix.board }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CUNEA_PQC_SIGNING_KEY_JSON:-}" ]; then
+            echo "Skipping PQ firmware signing: CUNEA_PQC_SIGNING_KEY_JSON secret is not configured."
+            exit 0
+          fi
+          FW_FILE="firmware/out/cunea-slim-${BOARD}.bin"
+          SIG_FILE="${FW_FILE}.cuneasig.json"
+          case "${REF_NAME}" in
+            v[0-9]*.[0-9]*.[0-9]*) FW_VERSION="${REF_NAME}" ;;
+            *)
+              FW_VERSION=$(sed -n 's/^CUNEA_FIRMWARE_VERSION="\([^"]*\)"/\1/p' firmware/rootfs-overlay/etc/cunea-release | head -n 1)
+              FW_VERSION="v${FW_VERSION:-0.1.0}"
+              ;;
+          esac
+          node firmware/scripts/pqc-sign.mjs sign \
+            --file "${FW_FILE}" \
+            --board "${BOARD}" \
+            --version "${FW_VERSION}" \
+            --key-env CUNEA_PQC_SIGNING_KEY_JSON \
+            --git-commit "${GITHUB_SHA}"
+          node firmware/scripts/pqc-sign.mjs verify \
+            --file "${FW_FILE}" \
+            --sig "${SIG_FILE}" \
+            --pub firmware/keys/cunea-release-root.pub.json \
+            --board "${BOARD}"
+
+      - name: Attest SLSA build provenance with Sigstore
+        if: env.SKIP != '1'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: firmware/out/cunea-slim-${{ matrix.board }}.bin
+
       - name: Upload firmware artifact
         if: env.SKIP != '1'
         uses: actions/upload-artifact@v4
@@ -163,17 +210,16 @@ jobs:
           path: |
             firmware/out/cunea-slim-${{ matrix.board }}.bin
             firmware/out/cunea-slim-${{ matrix.board }}.bin.sha256
+            firmware/out/*.cuneasig.json
           if-no-files-found: error
 
       - name: Attach firmware image to GitHub Release on version tags
         if: env.SKIP != '1' && startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || \
-            gh release create "$TAG_NAME" --title "Cunea $TAG_NAME" --generate-notes
-          gh release upload "$TAG_NAME" \
-            "firmware/out/cunea-slim-${{ matrix.board }}.bin" \
-            "firmware/out/cunea-slim-${{ matrix.board }}.bin.sha256" \
-            --clobber
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Cunea ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            firmware/out/cunea-slim-${{ matrix.board }}.bin
+            firmware/out/cunea-slim-${{ matrix.board }}.bin.sha256
+            firmware/out/*.cuneasig.json

@@ -35,6 +35,12 @@ esac
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 FIRMWARE_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 OVERLAY_DIR="$FIRMWARE_DIR/rootfs-overlay"
+PQ_ROOT_KEY="$FIRMWARE_DIR/keys/cunea-release-root.pub.json"
+
+[ -f "$PQ_ROOT_KEY" ] || {
+    printf 'Missing pinned PQ root public key: %s\n' "$PQ_ROOT_KEY" >&2
+    exit 1
+}
 
 for req in \
     var/www/x/cunea-pair.cgi \
@@ -45,12 +51,18 @@ for req in \
     etc/init.d/S96cunea-p2p \
     etc/init.d/S97cunea-firstboot \
     etc/mdns.d/cunea-eye.service \
-    etc/cunea-release; do
+    etc/cunea-release \
+    etc/cunea-ota-root.pub.json; do
     [ -f "$OVERLAY_DIR/$req" ] || {
         printf 'Missing overlay file: %s\n' "$req" >&2
         exit 1
     }
 done
+
+cmp -s "$PQ_ROOT_KEY" "$OVERLAY_DIR/etc/cunea-ota-root.pub.json" || {
+    printf 'Pinned PQ root public key mismatch with rootfs-overlay/etc/cunea-ota-root.pub.json\n' >&2
+    exit 1
+}
 
 archive=$(mktemp "${TMPDIR:-/tmp}/cunea-convert.XXXXXX")
 trap 'rm -f "$archive"' EXIT
@@ -65,7 +77,8 @@ COPYFILE_DISABLE=1 tar -C "$OVERLAY_DIR" -cf "$archive" \
     etc/init.d/S96cunea-p2p \
     etc/init.d/S97cunea-firstboot \
     etc/mdns.d/cunea-eye.service \
-    etc/cunea-release
+    etc/cunea-release \
+    etc/cunea-ota-root.pub.json
 
 ssh -T "$ssh_target" "$(cat <<'REMOTE'
 set -eu
@@ -108,6 +121,7 @@ install_atomic "$stage/etc/init.d/S96cunea-p2p" /etc/init.d/S96cunea-p2p 755
 install_atomic "$stage/etc/init.d/S97cunea-firstboot" /etc/init.d/S97cunea-firstboot 755
 install_atomic "$stage/etc/mdns.d/cunea-eye.service" /etc/mdns.d/cunea-eye.service 644
 install_atomic "$stage/etc/cunea-release" /etc/cunea-release 644
+install_atomic "$stage/etc/cunea-ota-root.pub.json" /etc/cunea-ota-root.pub.json 644
 
 # Wire 2-second button pairing into /etc/thingino-button.conf (backing up original once).
 button_conf=""
@@ -204,6 +218,7 @@ chmod 644 /etc/cunea-firstboot.done
 printf '=== Cunea Slim-Thingino Conversion Verified ===\n'
 printf '  Pairing CGI:   %s\n' "$([ -x /var/www/x/cunea-pair.cgi ] && printf ok || printf missing)"
 printf '  OTA CGI:       %s\n' "$([ -x /var/www/x/cunea-ota.cgi ] && printf ok || printf missing)"
+printf '  PQ root key:   %s\n' "$([ -f /etc/cunea-ota-root.pub.json ] && printf ok || printf missing)"
 printf '  Button hook:   %s\n' "$([ -n "$button_conf" ] && grep -q cunea-pair-button "$button_conf" && printf ok || printf missing)"
 printf '  mDNS service:  %s\n' "$([ -f /etc/mdns.d/cunea-eye.service ] && printf '_cunea-eye._tcp' || printf missing)"
 printf '  P2P service:   %s\n' "$(/etc/init.d/S96cunea-p2p status 2>/dev/null || printf stopped)"
