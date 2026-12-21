@@ -13,7 +13,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { openTransportEnvelope, sealTransportEnvelope } from './remote-transport.ts';
+import {
+  ML_KEM_768_PUBLIC_KEY_BYTES,
+  openTransportEnvelope,
+  sealHybridTransportEnvelope,
+  sealTransportEnvelope,
+} from './remote-transport.ts';
 import type { E2eeEnvelope } from './remote-transport.ts';
 
 export const CRDT_STATE_FILENAME = 'crdt-state.json';
@@ -70,6 +75,14 @@ export interface SealedSyncDelta {
   fromNodeId: string;
   sentAt: string;
   envelope: TransportEnvelope;
+}
+
+export interface SealSyncDeltaOptions {
+  mlKem768PublicKey?: string | KeyObject;
+}
+
+export interface OpenSyncDeltaOptions {
+  mlKem768PrivateKey?: string | KeyObject;
 }
 
 export interface CrdtSyncLedgerOptions {
@@ -321,6 +334,57 @@ function normalizeRecipientX25519Key(key: string | KeyObject): string | KeyObjec
   return raw.toString('base64url');
 }
 
+function normalizeRecipientMlKem768Key(key: string | KeyObject): string | KeyObject {
+  if (typeof key !== 'string') {
+    return key;
+  }
+  const trimmed = key.trim();
+  if (!trimmed) {
+    throw new TypeError('recipientMlKem768PublicKey must be non-empty.');
+  }
+  let raw: Buffer;
+  if (B64_URL_RE.test(trimmed)) {
+    raw = Buffer.from(trimmed, 'base64url');
+    if (raw.length !== ML_KEM_768_PUBLIC_KEY_BYTES || raw.toString('base64url') !== trimmed) {
+      throw new TypeError(
+        `recipientMlKem768PublicKey must be a canonical ${ML_KEM_768_PUBLIC_KEY_BYTES}-byte base64url or base64 key.`,
+      );
+    }
+  } else if (trimmed.length % 4 === 0 && B64_STD_RE.test(trimmed)) {
+    raw = Buffer.from(trimmed, 'base64');
+    if (raw.length !== ML_KEM_768_PUBLIC_KEY_BYTES || raw.toString('base64') !== trimmed) {
+      throw new TypeError(
+        `recipientMlKem768PublicKey must be a canonical ${ML_KEM_768_PUBLIC_KEY_BYTES}-byte base64url or base64 key.`,
+      );
+    }
+  } else {
+    throw new TypeError('Invalid recipientMlKem768PublicKey encoding.');
+  }
+  return raw.toString('base64url');
+}
+
+function resolveOptionalMlKemPublicKey(
+  input?: string | KeyObject | SealSyncDeltaOptions,
+): string | KeyObject | undefined {
+  if (input === undefined) return undefined;
+  if (typeof input === 'string') return input;
+  if (isPlainObject(input)) {
+    return (input as SealSyncDeltaOptions).mlKem768PublicKey;
+  }
+  return input as KeyObject;
+}
+
+function resolveOptionalMlKemPrivateKey(
+  input?: string | KeyObject | OpenSyncDeltaOptions,
+): string | KeyObject | undefined {
+  if (input === undefined) return undefined;
+  if (typeof input === 'string') return input;
+  if (isPlainObject(input)) {
+    return (input as OpenSyncDeltaOptions).mlKem768PrivateKey;
+  }
+  return input as KeyObject;
+}
+
 function secureDirectory(directory: string): void {
   const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
@@ -523,16 +587,29 @@ export function receiveHlc(
 }
 
 /**
- * Seals a CRDT delta packet end-to-end encrypted (`X25519 + HKDF-SHA256 + AES-256-GCM`)
- * to a peer device's X25519 public key for zero-knowledge multi-device sync transport.
+ * Seals a CRDT delta packet end-to-end encrypted to a peer device's public key(s) for
+ * zero-knowledge multi-device sync transport.
+ * When `recipientMlKem768PublicKey` (or `{ mlKem768PublicKey }`) is provided, automatically
+ * seals with a Post-Quantum Hybrid `v: 2` (`X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`) envelope;
+ * otherwise seals with a classical `v: 1` (`X25519 + HKDF-SHA256 + AES-256-GCM`) envelope.
  */
 export function sealSyncDelta(
   packet: CrdtDeltaPacket,
   recipientX25519PublicKey: string | KeyObject,
+  recipientMlKem768PublicKey?: string | KeyObject | SealSyncDeltaOptions,
 ): SealedSyncDelta {
   const validated = validateDeltaPacket(packet);
-  const normalizedKey = normalizeRecipientX25519Key(recipientX25519PublicKey);
-  const envelope = sealTransportEnvelope(JSON.stringify(validated), normalizedKey);
+  const normalizedX25519Key = normalizeRecipientX25519Key(recipientX25519PublicKey);
+  const mlKemKey = resolveOptionalMlKemPublicKey(recipientMlKem768PublicKey);
+  const serialized = JSON.stringify(validated);
+  const envelope =
+    mlKemKey !== undefined
+      ? sealHybridTransportEnvelope(
+          serialized,
+          normalizedX25519Key,
+          normalizeRecipientMlKem768Key(mlKemKey),
+        )
+      : sealTransportEnvelope(serialized, normalizedX25519Key);
   return {
     fromNodeId: validated.fromNodeId,
     sentAt: validated.sentAt,
@@ -541,12 +618,14 @@ export function sealSyncDelta(
 }
 
 /**
- * Decrypts, authenticates, and validates a `SealedSyncDelta` using the recipient's X25519 private key.
+ * Decrypts, authenticates, and validates a `SealedSyncDelta` (`v: 1` or `v: 2` hybrid PQ)
+ * using the recipient's X25519 private key (and ML-KEM-768 private key for `v: 2` envelopes).
  * Throws if decryption fails, ciphertext or envelope metadata was tampered with, or structure is invalid.
  */
 export function openSyncDelta(
   sealed: SealedSyncDelta,
   recipientX25519PrivateKey: string | KeyObject,
+  recipientMlKem768PrivateKey?: string | KeyObject | OpenSyncDeltaOptions,
 ): CrdtDeltaPacket {
   if (!isPlainObject(sealed)) {
     throw new TypeError('Sealed sync delta must be an object.');
@@ -557,9 +636,12 @@ export function openSyncDelta(
     throw new TypeError('sealed.envelope must be an encrypted transport envelope.');
   }
 
+  const mlKemPrivateKey = resolveOptionalMlKemPrivateKey(recipientMlKem768PrivateKey);
   const plaintext = openTransportEnvelope(
     sealed.envelope as unknown as TransportEnvelope,
     recipientX25519PrivateKey,
+    undefined,
+    mlKemPrivateKey,
   );
 
   let parsed: unknown;

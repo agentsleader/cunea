@@ -455,6 +455,8 @@ test('RemoteTransportManager handles relay auth, invites, signaling, E2EE API di
   const identityPublic = manager.getNodeIdentityPublic();
   assert.equal('ed25519PrivateKey' in identityPublic, false);
   assert.equal('x25519PrivateKey' in identityPublic, false);
+  assert.equal('mlKem768PrivateKey' in identityPublic, false);
+  assert.equal(Buffer.from(identityPublic.mlKem768PublicKey, 'base64url').length, 1184);
 
   await manager.updateConfig({
     relayEnabled: true,

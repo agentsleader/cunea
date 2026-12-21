@@ -5,7 +5,9 @@ import {
   createHash,
   createPrivateKey,
   createPublicKey,
+  decapsulate,
   diffieHellman,
+  encapsulate,
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
@@ -36,10 +38,13 @@ import {
   DEFAULT_TRANSPORT_ORDER,
   isTransportFlavor,
   normalizeTransportOrder,
+  PQ_E2EE_ALGORITHM,
   validateRelayUrl,
 } from '../../../packages/shared/src/remote-transport.ts';
 import type {
   E2eeEnvelope,
+  E2eeEnvelopeV1,
+  E2eeEnvelopeV2,
   RelayIceServer,
   RelayInvite,
   RelayPairingScheme,
@@ -48,8 +53,27 @@ import type {
   TransportFlavor,
 } from '../../../packages/shared/src/remote-transport.ts';
 
+export const ML_KEM_768_SPKI_PREFIX = Buffer.from(
+  '308204b2300b0609608648016503040402038204a100',
+  'hex',
+);
+export const ML_KEM_768_PUBLIC_KEY_BYTES = 1184;
+export const ML_KEM_768_CIPHERTEXT_BYTES = 1088;
+export const PQ_E2EE_STANDARD = 'NIST FIPS 203' as const;
+
+export { PQ_E2EE_ALGORITHM };
+
+export interface MlKem768KeyPair {
+  publicKey: KeyObject;
+  privateKey: KeyObject;
+  rawPublicKey: string;
+  privateKeyPkcs8: string;
+}
+
 export type {
   E2eeEnvelope,
+  E2eeEnvelopeV1,
+  E2eeEnvelopeV2,
   RelayIceServer,
   RelayInvite,
   RelayPairingScheme,
@@ -61,6 +85,7 @@ export type {
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
 const E2EE_INFO = Buffer.from('cunea-e2ee-v1', 'utf8');
+const PQ_E2EE_INFO = Buffer.from('cunea-pq-e2ee-v2:x25519-ml-kem-768-aes-256-gcm', 'utf8');
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 const ICE_URL_RE = /^(?:stuns?|turns?):[^\s\u0000-\u001f\u007f]+$/i;
@@ -77,12 +102,14 @@ export interface NodeIdentityPublic {
   nodeId: string;
   ed25519PublicKey: string;
   x25519PublicKey: string;
+  mlKem768PublicKey: string;
   createdAt: string;
 }
 
 export interface NodeIdentity extends NodeIdentityPublic {
   ed25519PrivateKey: KeyObject;
   x25519PrivateKey: KeyObject;
+  mlKem768PrivateKey: KeyObject;
 }
 
 export interface StoredTransportConfig {
@@ -188,6 +215,8 @@ interface StoredNodeIdentityFile {
   ed25519PrivateKeyPkcs8: string;
   x25519PublicKey: string;
   x25519PrivateKeyPkcs8: string;
+  mlKem768PublicKey?: string;
+  mlKem768PrivateKeyPkcs8?: string;
 }
 
 interface ActiveInviteRecord {
@@ -306,15 +335,30 @@ function deriveNodeId(ed25519RawPublicKey: Buffer): string {
   return createHash('sha256').update(ed25519RawPublicKey).digest('hex').slice(0, 16);
 }
 
+function isAllZero(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    acc |= bytes[i];
+  }
+  return acc === 0;
+}
+
 function importX25519PublicKey(key: string | KeyObject): { keyObject: KeyObject; raw: Buffer } {
   if (typeof key === 'string') {
     const raw = decodeStrictBase64Url(key, 32);
+    if (isAllZero(raw)) {
+      throw new TypeError('X25519 public key must not be the all-zero key.');
+    }
     return { keyObject: createPublicKeyFromRaw(raw, X25519_SPKI_PREFIX), raw };
   }
   if (key.type !== 'public' || key.asymmetricKeyType !== 'x25519') {
     throw new TypeError('Expected an X25519 public key.');
   }
-  return { keyObject: key, raw: extractRawPublicKey(key, X25519_SPKI_PREFIX) };
+  const raw = extractRawPublicKey(key, X25519_SPKI_PREFIX);
+  if (isAllZero(raw)) {
+    throw new TypeError('X25519 public key must not be the all-zero key.');
+  }
+  return { keyObject: key, raw };
 }
 
 function importX25519PrivateKey(key: string | KeyObject): KeyObject {
@@ -333,8 +377,80 @@ function importX25519PrivateKey(key: string | KeyObject): KeyObject {
   return key;
 }
 
+function extractRawMlKem768PublicKey(publicKey: KeyObject): Buffer {
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  if (
+    spki.length !== ML_KEM_768_SPKI_PREFIX.length + ML_KEM_768_PUBLIC_KEY_BYTES ||
+    !spki.subarray(0, ML_KEM_768_SPKI_PREFIX.length).equals(ML_KEM_768_SPKI_PREFIX)
+  ) {
+    throw new TypeError('Unexpected ML-KEM-768 SPKI public key encoding.');
+  }
+  return spki.subarray(ML_KEM_768_SPKI_PREFIX.length);
+}
+
+function importMlKem768PublicKey(key: string | KeyObject): { keyObject: KeyObject; raw: Buffer } {
+  if (typeof key === 'string') {
+    const raw = decodeStrictBase64Url(key, ML_KEM_768_PUBLIC_KEY_BYTES);
+    const keyObject = createPublicKey({
+      key: Buffer.concat([ML_KEM_768_SPKI_PREFIX, raw]),
+      format: 'der',
+      type: 'spki',
+    });
+    if (keyObject.asymmetricKeyType !== 'ml-kem-768') {
+      throw new TypeError('Expected an ML-KEM-768 public key.');
+    }
+    return { keyObject, raw };
+  }
+  if (key.type !== 'public' || key.asymmetricKeyType !== 'ml-kem-768') {
+    throw new TypeError('Expected an ML-KEM-768 public key.');
+  }
+  return { keyObject: key, raw: extractRawMlKem768PublicKey(key) };
+}
+
+function importMlKem768PrivateKey(key: string | KeyObject): KeyObject {
+  if (typeof key === 'string') {
+    const keyObject = key.includes('BEGIN PRIVATE KEY')
+      ? createPrivateKey(key)
+      : createPrivateKey({ key: decodeStrictBase64Url(key), format: 'der', type: 'pkcs8' });
+    if (keyObject.asymmetricKeyType !== 'ml-kem-768') {
+      throw new TypeError('Expected an ML-KEM-768 private key.');
+    }
+    return keyObject;
+  }
+  if (key.type !== 'private' || key.asymmetricKeyType !== 'ml-kem-768') {
+    throw new TypeError('Expected an ML-KEM-768 private key.');
+  }
+  return key;
+}
+
+/**
+ * Generates a NIST FIPS 203 ML-KEM-768 keypair using Node.js native `node:crypto`.
+ */
+export function generateMlKem768KeyPair(): MlKem768KeyPair {
+  const pair = generateKeyPairSync('ml-kem-768');
+  const rawPub = extractRawMlKem768PublicKey(pair.publicKey);
+  const pkcs8Der = pair.privateKey.export({ format: 'der', type: 'pkcs8' });
+  return {
+    publicKey: pair.publicKey,
+    privateKey: pair.privateKey,
+    rawPublicKey: rawPub.toString('base64url'),
+    privateKeyPkcs8: pkcs8Der.toString('base64url'),
+  };
+}
+
 function buildEffectiveAad(epk: string, aad?: Uint8Array | string): Buffer {
   const prefix = Buffer.from(`v1:${epk}`, 'utf8');
+  if (aad === undefined) return prefix;
+  const extra = typeof aad === 'string' ? Buffer.from(aad, 'utf8') : Buffer.from(aad);
+  return Buffer.concat([prefix, Buffer.from(':', 'utf8'), extra]);
+}
+
+function buildHybridEffectiveAad(
+  epk: string,
+  pqCtHashHex: string,
+  aad?: Uint8Array | string,
+): Buffer {
+  const prefix = Buffer.from(`v2:${epk}:${pqCtHashHex}`, 'utf8');
   if (aad === undefined) return prefix;
   const extra = typeof aad === 'string' ? Buffer.from(aad, 'utf8') : Buffer.from(aad);
   return Buffer.concat([prefix, Buffer.from(':', 'utf8'), extra]);
@@ -347,47 +463,240 @@ export function sealTransportEnvelope(
   plaintext: Uint8Array | string,
   recipientX25519PublicKey: string | KeyObject,
   aad?: Uint8Array | string,
-): E2eeEnvelope {
+): E2eeEnvelopeV1 {
   const { keyObject: recipientKey } = importX25519PublicKey(recipientX25519PublicKey);
   const ephemeral = generateKeyPairSync('x25519');
   const epkRaw = extractRawPublicKey(ephemeral.publicKey, X25519_SPKI_PREFIX);
   const epk = epkRaw.toString('base64url');
 
-  const sharedSecret = diffieHellman({
-    privateKey: ephemeral.privateKey,
-    publicKey: recipientKey,
-  });
-  const aesKey = Buffer.from(hkdfSync('sha256', sharedSecret, epkRaw, E2EE_INFO, 32));
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
-  cipher.setAAD(buildEffectiveAad(epk, aad));
+  let sharedSecret: Buffer | undefined;
+  let aesKey: Buffer | undefined;
+  try {
+    sharedSecret = diffieHellman({
+      privateKey: ephemeral.privateKey,
+      publicKey: recipientKey,
+    });
+    if (isAllZero(sharedSecret)) {
+      throw new Error('Derived all-zero X25519 shared secret.');
+    }
+    aesKey = Buffer.from(hkdfSync('sha256', sharedSecret, epkRaw, E2EE_INFO, 32));
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
+    cipher.setAAD(buildEffectiveAad(epk, aad));
 
-  const data = typeof plaintext === 'string' ? Buffer.from(plaintext, 'utf8') : Buffer.from(plaintext);
-  const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  const ct = Buffer.concat([encrypted, tag]).toString('base64url');
+    const data = typeof plaintext === 'string' ? Buffer.from(plaintext, 'utf8') : Buffer.from(plaintext);
+    const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const ct = Buffer.concat([encrypted, tag]).toString('base64url');
 
-  return {
-    v: 1,
-    epk,
-    iv: iv.toString('base64url'),
-    ct,
-  };
+    return {
+      v: 1,
+      epk,
+      iv: iv.toString('base64url'),
+      ct,
+    };
+  } finally {
+    sharedSecret?.fill(0);
+    aesKey?.fill(0);
+  }
 }
 
 /**
- * Opens and authenticates an `E2eeEnvelope` using the recipient's X25519 private key.
- * Throws on invalid encoding, tampered ciphertext, tampered IV, tampered epk, or mismatched AAD.
+ * Seals plaintext into a Post-Quantum Hybrid (`X25519 + NIST FIPS 203 ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`)
+ * E2EE v2 envelope compatible byte-for-byte with the Cunea viewer hybrid combiner.
+ */
+export function sealHybridTransportEnvelope(
+  plaintext: Uint8Array | string,
+  recipientX25519PublicKey: string | KeyObject,
+  recipientMlKem768PublicKey: string | KeyObject,
+  aad?: Uint8Array | string,
+): E2eeEnvelopeV2 {
+  const { keyObject: recipientX25519Pub, raw: recipientX25519Raw32 } = importX25519PublicKey(
+    recipientX25519PublicKey,
+  );
+  const { keyObject: recipientMlKem768Pub, raw: recipientMlKem768Raw1184 } = importMlKem768PublicKey(
+    recipientMlKem768PublicKey,
+  );
+
+  let ssPq: Buffer | undefined;
+  let ssClassic: Buffer | undefined;
+  let ikm: Buffer | undefined;
+  let aesKey: Buffer | undefined;
+
+  try {
+    const enc = encapsulate(recipientMlKem768Pub);
+    ssPq = Buffer.from(enc.sharedKey);
+    const ctPq = Buffer.from(enc.ciphertext);
+    if (ssPq.length !== 32 || ctPq.length !== ML_KEM_768_CIPHERTEXT_BYTES) {
+      throw new Error('Unexpected ML-KEM-768 encapsulation output length.');
+    }
+
+    const ephemeral = generateKeyPairSync('x25519');
+    const epkRaw = extractRawPublicKey(ephemeral.publicKey, X25519_SPKI_PREFIX);
+    const epk = epkRaw.toString('base64url');
+    const pqCt = ctPq.toString('base64url');
+
+    ssClassic = diffieHellman({
+      privateKey: ephemeral.privateKey,
+      publicKey: recipientX25519Pub,
+    });
+    if (ssClassic.length !== 32 || isAllZero(ssClassic)) {
+      throw new Error('Derived invalid all-zero X25519 shared secret.');
+    }
+
+    ikm = Buffer.concat([ssPq, ssClassic]);
+    const salt = createHash('sha256')
+      .update(ctPq)
+      .update(epkRaw)
+      .update(recipientX25519Raw32)
+      .update(recipientMlKem768Raw1184)
+      .digest();
+    aesKey = Buffer.from(hkdfSync('sha256', ikm, salt, PQ_E2EE_INFO, 32));
+
+    const pqCtHashHex = createHash('sha256').update(ctPq).digest('hex');
+    const effectiveAad = buildHybridEffectiveAad(epk, pqCtHashHex, aad);
+
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
+    cipher.setAAD(effectiveAad);
+
+    const data = typeof plaintext === 'string' ? Buffer.from(plaintext, 'utf8') : Buffer.from(plaintext);
+    const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const ct = Buffer.concat([encrypted, tag]).toString('base64url');
+
+    return {
+      v: 2,
+      alg: PQ_E2EE_ALGORITHM,
+      epk,
+      pqCt,
+      iv: iv.toString('base64url'),
+      ct,
+    };
+  } finally {
+    ssPq?.fill(0);
+    ssClassic?.fill(0);
+    ikm?.fill(0);
+    aesKey?.fill(0);
+  }
+}
+
+/**
+ * Opens and authenticates a Post-Quantum Hybrid `E2eeEnvelopeV2` using the recipient's X25519 and ML-KEM-768 private keys.
+ * Throws on invalid encoding, tampered ciphertext/pqCt/epk/IV, wrong key, or mismatched AAD.
+ */
+export function openHybridTransportEnvelope(
+  envelope: E2eeEnvelopeV2,
+  recipientX25519PrivateKey: string | KeyObject,
+  recipientMlKem768PrivateKey: string | KeyObject,
+  aad?: Uint8Array | string,
+): Buffer {
+  if (!envelope || typeof envelope !== 'object' || envelope.v !== 2) {
+    throw new TypeError('Expected a v2 hybrid PQ E2EE envelope.');
+  }
+  if (envelope.alg !== PQ_E2EE_ALGORITHM) {
+    throw new TypeError('Unsupported hybrid PQ E2EE algorithm.');
+  }
+
+  const epkRaw = decodeStrictBase64Url(envelope.epk, 32);
+  if (isAllZero(epkRaw)) {
+    throw new TypeError('Invalid all-zero ephemeral X25519 public key.');
+  }
+  const ctPq = decodeStrictBase64Url(envelope.pqCt, ML_KEM_768_CIPHERTEXT_BYTES);
+  const iv = decodeStrictBase64Url(envelope.iv, 12);
+  const ctWithTag = decodeStrictBase64Url(envelope.ct);
+  if (ctWithTag.length < 16) {
+    throw new TypeError('Truncated E2EE ciphertext.');
+  }
+
+  const recipientX25519Private = importX25519PrivateKey(recipientX25519PrivateKey);
+  const recipientMlKem768Private = importMlKem768PrivateKey(recipientMlKem768PrivateKey);
+  const recipientX25519Raw32 = extractRawPublicKey(
+    createPublicKey(recipientX25519Private),
+    X25519_SPKI_PREFIX,
+  );
+  const recipientMlKem768Raw1184 = extractRawMlKem768PublicKey(
+    createPublicKey(recipientMlKem768Private),
+  );
+  const ephemeralPublic = createPublicKeyFromRaw(epkRaw, X25519_SPKI_PREFIX);
+
+  let ssPq: Buffer | undefined;
+  let ssClassic: Buffer | undefined;
+  let ikm: Buffer | undefined;
+  let aesKey: Buffer | undefined;
+
+  try {
+    ssPq = Buffer.from(decapsulate(recipientMlKem768Private, ctPq));
+    if (ssPq.length !== 32) {
+      throw new Error('Unexpected ML-KEM-768 decapsulation output length.');
+    }
+
+    ssClassic = diffieHellman({
+      privateKey: recipientX25519Private,
+      publicKey: ephemeralPublic,
+    });
+    if (ssClassic.length !== 32 || isAllZero(ssClassic)) {
+      throw new Error('Derived invalid all-zero X25519 shared secret.');
+    }
+
+    ikm = Buffer.concat([ssPq, ssClassic]);
+    const salt = createHash('sha256')
+      .update(ctPq)
+      .update(epkRaw)
+      .update(recipientX25519Raw32)
+      .update(recipientMlKem768Raw1184)
+      .digest();
+    aesKey = Buffer.from(hkdfSync('sha256', ikm, salt, PQ_E2EE_INFO, 32));
+
+    const pqCtHashHex = createHash('sha256').update(ctPq).digest('hex');
+    const effectiveAad = buildHybridEffectiveAad(envelope.epk, pqCtHashHex, aad);
+
+    const ciphertext = ctWithTag.subarray(0, ctWithTag.length - 16);
+    const tag = ctWithTag.subarray(ctWithTag.length - 16);
+    const decipher = createDecipheriv('aes-256-gcm', aesKey, iv);
+    decipher.setAAD(effectiveAad);
+    decipher.setAuthTag(tag);
+
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } finally {
+    ssPq?.fill(0);
+    ssClassic?.fill(0);
+    ikm?.fill(0);
+    aesKey?.fill(0);
+  }
+}
+
+/**
+ * Opens and authenticates an `E2eeEnvelope` (`v: 1` classical X25519 or `v: 2` hybrid X25519 + ML-KEM-768).
+ * Throws on invalid encoding, tampered ciphertext, tampered IV, tampered epk/pqCt, missing ML-KEM key for v2, or mismatched AAD.
  */
 export function openTransportEnvelope(
   envelope: E2eeEnvelope,
   recipientX25519PrivateKey: string | KeyObject,
   aad?: Uint8Array | string,
+  recipientMlKem768PrivateKey?: string | KeyObject,
 ): Buffer {
-  if (!envelope || typeof envelope !== 'object' || envelope.v !== 1) {
+  if (!envelope || typeof envelope !== 'object') {
+    throw new TypeError('Unsupported E2EE envelope version.');
+  }
+  if (envelope.v === 2) {
+    if (recipientMlKem768PrivateKey === undefined) {
+      throw new TypeError('ML-KEM-768 private key is required to open a v2 hybrid PQ E2EE envelope.');
+    }
+    return openHybridTransportEnvelope(
+      envelope as E2eeEnvelopeV2,
+      recipientX25519PrivateKey,
+      recipientMlKem768PrivateKey,
+      aad,
+    );
+  }
+  if (envelope.v !== 1) {
     throw new TypeError('Unsupported E2EE envelope version.');
   }
   const epkRaw = decodeStrictBase64Url(envelope.epk, 32);
+  if (isAllZero(epkRaw)) {
+    throw new TypeError('Invalid all-zero ephemeral X25519 public key.');
+  }
   const iv = decodeStrictBase64Url(envelope.iv, 12);
   const ctWithTag = decodeStrictBase64Url(envelope.ct);
   if (ctWithTag.length < 16) {
@@ -396,19 +705,30 @@ export function openTransportEnvelope(
 
   const recipientPrivate = importX25519PrivateKey(recipientX25519PrivateKey);
   const ephemeralPublic = createPublicKeyFromRaw(epkRaw, X25519_SPKI_PREFIX);
-  const sharedSecret = diffieHellman({
-    privateKey: recipientPrivate,
-    publicKey: ephemeralPublic,
-  });
-  const aesKey = Buffer.from(hkdfSync('sha256', sharedSecret, epkRaw, E2EE_INFO, 32));
 
-  const ciphertext = ctWithTag.subarray(0, ctWithTag.length - 16);
-  const tag = ctWithTag.subarray(ctWithTag.length - 16);
-  const decipher = createDecipheriv('aes-256-gcm', aesKey, iv);
-  decipher.setAAD(buildEffectiveAad(envelope.epk, aad));
-  decipher.setAuthTag(tag);
+  let sharedSecret: Buffer | undefined;
+  let aesKey: Buffer | undefined;
+  try {
+    sharedSecret = diffieHellman({
+      privateKey: recipientPrivate,
+      publicKey: ephemeralPublic,
+    });
+    if (isAllZero(sharedSecret)) {
+      throw new Error('Derived all-zero X25519 shared secret.');
+    }
+    aesKey = Buffer.from(hkdfSync('sha256', sharedSecret, epkRaw, E2EE_INFO, 32));
 
-  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const ciphertext = ctWithTag.subarray(0, ctWithTag.length - 16);
+    const tag = ctWithTag.subarray(ctWithTag.length - 16);
+    const decipher = createDecipheriv('aes-256-gcm', aesKey, iv);
+    decipher.setAAD(buildEffectiveAad(envelope.epk, aad));
+    decipher.setAuthTag(tag);
+
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } finally {
+    sharedSecret?.fill(0);
+    aesKey?.fill(0);
+  }
 }
 
 export function buildNodeAuthMessage(nodeId: string, nonce: string): Buffer {
@@ -478,18 +798,57 @@ export function loadOrCreateNodeIdentity(dataDir: string, now: () => number = Da
       throw new Error('Node identity key mismatch.');
     }
 
+    let mlKem768PublicKey: string;
+    let mlKem768PrivateKey: KeyObject;
+    const hasMlKemPub = record.mlKem768PublicKey !== undefined;
+    const hasMlKemPriv = record.mlKem768PrivateKeyPkcs8 !== undefined;
+
+    if (hasMlKemPub && hasMlKemPriv) {
+      if (typeof record.mlKem768PublicKey !== 'string' || typeof record.mlKem768PrivateKeyPkcs8 !== 'string') {
+        throw new Error('Corrupt node identity file: invalid ML-KEM-768 key fields.');
+      }
+      mlKem768PrivateKey = importMlKem768PrivateKey(record.mlKem768PrivateKeyPkcs8);
+      const mlKem768RawPub = extractRawMlKem768PublicKey(createPublicKey(mlKem768PrivateKey));
+      if (mlKem768RawPub.toString('base64url') !== record.mlKem768PublicKey) {
+        throw new Error('Node identity ML-KEM-768 key mismatch.');
+      }
+      mlKem768PublicKey = record.mlKem768PublicKey;
+    } else if (!hasMlKemPub && !hasMlKemPriv) {
+      // Seamlessly upgrade legacy Ed25519+X25519 identity files with an ML-KEM-768 keypair.
+      const mlKem = generateMlKem768KeyPair();
+      mlKem768PublicKey = mlKem.rawPublicKey;
+      mlKem768PrivateKey = mlKem.privateKey;
+      const upgraded: StoredNodeIdentityFile = {
+        version: 1,
+        nodeId: expectedNodeId,
+        createdAt: record.createdAt,
+        ed25519PublicKey: record.ed25519PublicKey,
+        ed25519PrivateKeyPkcs8: record.ed25519PrivateKeyPkcs8,
+        x25519PublicKey: record.x25519PublicKey,
+        x25519PrivateKeyPkcs8: record.x25519PrivateKeyPkcs8,
+        mlKem768PublicKey,
+        mlKem768PrivateKeyPkcs8: mlKem.privateKeyPkcs8,
+      };
+      writePrivateJsonFile(filePath, upgraded);
+    } else {
+      throw new Error('Corrupt node identity file: incomplete ML-KEM-768 keypair.');
+    }
+
     return {
       nodeId: expectedNodeId,
       ed25519PublicKey: record.ed25519PublicKey,
       x25519PublicKey: record.x25519PublicKey,
+      mlKem768PublicKey,
       createdAt: record.createdAt,
       ed25519PrivateKey,
       x25519PrivateKey,
+      mlKem768PrivateKey,
     };
   }
 
   const ed25519 = generateKeyPairSync('ed25519');
   const x25519 = generateKeyPairSync('x25519');
+  const mlKem = generateMlKem768KeyPair();
   const ed25519RawPub = extractRawPublicKey(ed25519.publicKey, ED25519_SPKI_PREFIX);
   const x25519RawPub = extractRawPublicKey(x25519.publicKey, X25519_SPKI_PREFIX);
   const nodeId = deriveNodeId(ed25519RawPub);
@@ -503,6 +862,8 @@ export function loadOrCreateNodeIdentity(dataDir: string, now: () => number = Da
     ed25519PrivateKeyPkcs8: ed25519.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url'),
     x25519PublicKey: x25519RawPub.toString('base64url'),
     x25519PrivateKeyPkcs8: x25519.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url'),
+    mlKem768PublicKey: mlKem.rawPublicKey,
+    mlKem768PrivateKeyPkcs8: mlKem.privateKeyPkcs8,
   };
   writePrivateJsonFile(filePath, stored);
 
@@ -510,9 +871,11 @@ export function loadOrCreateNodeIdentity(dataDir: string, now: () => number = Da
     nodeId,
     ed25519PublicKey: stored.ed25519PublicKey,
     x25519PublicKey: stored.x25519PublicKey,
+    mlKem768PublicKey: mlKem.rawPublicKey,
     createdAt,
     ed25519PrivateKey: ed25519.privateKey,
     x25519PrivateKey: x25519.privateKey,
+    mlKem768PrivateKey: mlKem.privateKey,
   };
 }
 
@@ -801,6 +1164,7 @@ class BlindRelayClient {
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   #reconnectAttempt = 0;
   #peers = new Set<string>();
+  #peerMlKem768Keys = new Map<string, string>();
   #peerCountOverride: number | null = null;
   #invites = new Map<string, ActiveInviteRecord>();
 
@@ -899,6 +1263,7 @@ class BlindRelayClient {
       relayUrl: this.#relayUrl,
       nodeId: this.#identity.nodeId,
       nodeX25519PublicKey: this.#identity.x25519PublicKey,
+      nodeMlKem768PublicKey: this.#identity.mlKem768PublicKey,
       inviteId,
       joinSecret,
     });
@@ -908,6 +1273,7 @@ class BlindRelayClient {
       nodeId: this.#identity.nodeId,
       relayUrl: this.#relayUrl,
       nodeX25519PublicKey: this.#identity.x25519PublicKey,
+      nodeMlKem768PublicKey: this.#identity.mlKem768PublicKey,
       joinSecret,
       expiresAt,
       pairingUri,
@@ -948,6 +1314,7 @@ class BlindRelayClient {
     this.#socket = null;
     this.#connected = false;
     this.#peers.clear();
+    this.#peerMlKem768Keys.clear();
     this.#peerCountOverride = null;
     if (socket) {
       try {
@@ -1064,6 +1431,7 @@ class BlindRelayClient {
           nodeId: this.#identity.nodeId,
           ed25519PublicKey: this.#identity.ed25519PublicKey,
           x25519PublicKey: this.#identity.x25519PublicKey,
+          mlKem768PublicKey: this.#identity.mlKem768PublicKey,
           nonce: msg.nonce,
           signature,
         });
@@ -1091,6 +1459,19 @@ class BlindRelayClient {
         if (peerId) {
           this.#peers.add(peerId);
           this.#peerCountOverride = null;
+          const peerPqKey = typeof msg.clientMlKem768PublicKey === 'string'
+            ? msg.clientMlKem768PublicKey
+            : typeof msg.mlKem768PublicKey === 'string'
+              ? msg.mlKem768PublicKey
+              : undefined;
+          if (peerPqKey) {
+            try {
+              importMlKem768PublicKey(peerPqKey);
+              this.#peerMlKem768Keys.set(peerId, peerPqKey);
+            } catch {
+              /* Ignore invalid peer ML-KEM-768 key on join metadata. */
+            }
+          }
         }
         return;
       }
@@ -1103,6 +1484,7 @@ class BlindRelayClient {
             : null;
         if (peerId) {
           this.#peers.delete(peerId);
+          this.#peerMlKem768Keys.delete(peerId);
           this.#peerCountOverride = null;
         }
         return;
@@ -1165,10 +1547,16 @@ class BlindRelayClient {
     if (!msg.envelope || typeof msg.envelope !== 'object' || Array.isArray(msg.envelope)) return;
 
     const outerClientPub = typeof msg.clientX25519PublicKey === 'string' ? msg.clientX25519PublicKey : undefined;
+    const outerClientPqPub = typeof msg.clientMlKem768PublicKey === 'string' ? msg.clientMlKem768PublicKey : undefined;
 
     let plaintext: Buffer;
     try {
-      plaintext = openTransportEnvelope(msg.envelope as E2eeEnvelope, this.#identity.x25519PrivateKey);
+      plaintext = openTransportEnvelope(
+        msg.envelope as E2eeEnvelope,
+        this.#identity.x25519PrivateKey,
+        undefined,
+        this.#identity.mlKem768PrivateKey,
+      );
     } catch {
       return;
     }
@@ -1186,11 +1574,25 @@ class BlindRelayClient {
     const method = typeof req.method === 'string' ? req.method.toUpperCase() : '';
     const path = typeof req.path === 'string' ? req.path : '';
     const innerClientPub = typeof req.clientX25519PublicKey === 'string' ? req.clientX25519PublicKey : undefined;
+    const innerClientPqPub = typeof req.clientMlKem768PublicKey === 'string' ? req.clientMlKem768PublicKey : undefined;
 
     if (!reqId) return;
     if (outerClientPub && innerClientPub && outerClientPub !== innerClientPub) return;
+    if (outerClientPqPub && innerClientPqPub && outerClientPqPub !== innerClientPqPub) return;
     const clientX25519PublicKey = innerClientPub ?? outerClientPub;
     if (!clientX25519PublicKey) return;
+
+    const explicitClientPqPub = innerClientPqPub ?? outerClientPqPub;
+    if (explicitClientPqPub !== undefined) {
+      try {
+        importMlKem768PublicKey(explicitClientPqPub);
+      } catch {
+        // Reject malformed client ML-KEM-768 key instead of silently downgrading to classical v1.
+        return;
+      }
+      this.#peerMlKem768Keys.set(clientId, explicitClientPqPub);
+    }
+    const clientMlKem768PublicKey = explicitClientPqPub ?? this.#peerMlKem768Keys.get(clientId);
 
     const sendEncryptedResponse = (response: {
       reqId: string;
@@ -1200,7 +1602,10 @@ class BlindRelayClient {
       bodyBase64?: string;
     }) => {
       try {
-        const sealed = sealTransportEnvelope(JSON.stringify(response), clientX25519PublicKey);
+        const serialized = JSON.stringify(response);
+        const sealed: E2eeEnvelope = clientMlKem768PublicKey
+          ? sealHybridTransportEnvelope(serialized, clientX25519PublicKey, clientMlKem768PublicKey)
+          : sealTransportEnvelope(serialized, clientX25519PublicKey);
         this.#sendJson({
           type: 'e2ee',
           to: clientId,
@@ -1363,6 +1768,12 @@ export function createRemoteTransportManager(
     return {
       nodeId: identity.nodeId,
       nodeX25519PublicKey: identity.x25519PublicKey,
+      nodeMlKem768PublicKey: identity.mlKem768PublicKey,
+      pqE2ee: {
+        enabled: true,
+        algorithm: PQ_E2EE_ALGORITHM,
+        standard: PQ_E2EE_STANDARD,
+      },
       activeFlavors,
       preferredOrder: [...config.preferredOrder],
       endpoints,
@@ -1439,6 +1850,7 @@ export function createRemoteTransportManager(
         nodeId: identity.nodeId,
         ed25519PublicKey: identity.ed25519PublicKey,
         x25519PublicKey: identity.x25519PublicKey,
+        mlKem768PublicKey: identity.mlKem768PublicKey,
         createdAt: identity.createdAt,
       };
     },

@@ -1,4 +1,12 @@
-import { ENVELOPE_VERSION, isValidRawKey32B64, type EncryptedEnvelope } from "./crypto-envelope.ts";
+import {
+  decodeBase64Strict,
+  ENVELOPE_PQ_VERSION,
+  ENVELOPE_VERSION,
+  isValidRawKey32B64,
+  ML_KEM_768_CIPHERTEXT_BYTES,
+  PQ_E2EE_ALGORITHM,
+  type EncryptedEnvelope,
+} from "./crypto-envelope.ts";
 
 export const RELAY_PROTOCOL_VERSION = 1 as const;
 export const RELAY_SERVER_VERSION = "0.1.0";
@@ -225,33 +233,81 @@ export function isValidBase64String(value: unknown, maxChars = 512 * 1024): valu
   return value.length % 4 !== 1 && BASE64URL_PATTERN.test(value);
 }
 
+const ENVELOPE_V1_ALLOWED_KEYS = new Set<string>(["v", "epk", "iv", "ct"]);
+const ENVELOPE_V2_ALLOWED_KEYS = new Set<string>(["v", "alg", "epk", "pqCt", "iv", "ct"]);
+const ENVELOPE_IV_BYTES = 12;
+const ENVELOPE_MIN_CT_BYTES = 16;
+const ENVELOPE_PQ_CT_MAX_CHARS = 1536; // 1088B base64 is 1452 chars (base64url is 1451 chars)
+
 /**
- * Validates ONLY the outer structural integrity of an E2EE envelope.
- * The relay NEVER inspects, parses, or decrypts `ct`.
+ * Validates ONLY the outer structural integrity of a v1 (X25519) or v2 (X25519 + ML-KEM-768 hybrid)
+ * E2EE envelope. The relay NEVER inspects, parses, or decrypts `ct` or `pqCt`.
  */
 export function isValidEncryptedEnvelopeShape(value: unknown): value is EncryptedEnvelope {
-  if (!value || typeof value !== "object") {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
   const candidate = value as Record<string, unknown>;
-  if (candidate.v !== ENVELOPE_VERSION) {
+  const version = candidate.v;
+  if (version !== ENVELOPE_VERSION && version !== ENVELOPE_PQ_VERSION) {
     return false;
   }
+
+  const allowedKeys = version === ENVELOPE_PQ_VERSION ? ENVELOPE_V2_ALLOWED_KEYS : ENVELOPE_V1_ALLOWED_KEYS;
+  for (const key of Object.keys(candidate)) {
+    if (!allowedKeys.has(key)) {
+      return false;
+    }
+  }
+
   if (!isValidRawKey32B64(candidate.epk)) {
     return false;
   }
+
   if (!isValidBase64String(candidate.iv, 32)) {
     return false;
   }
-  const ivBytes = candidate.iv.includes("-") || candidate.iv.includes("_") || !candidate.iv.includes("=")
-    ? Buffer.from(candidate.iv, "base64url")
-    : Buffer.from(candidate.iv, "base64");
-  if (ivBytes.length !== 12) {
+  let ivBytes: Buffer;
+  try {
+    ivBytes = decodeBase64Strict(candidate.iv, "envelope.iv");
+  } catch {
     return false;
   }
+  if (ivBytes.length !== ENVELOPE_IV_BYTES) {
+    return false;
+  }
+
   if (!isValidBase64String(candidate.ct)) {
     return false;
   }
+  let ctBytes: Buffer;
+  try {
+    ctBytes = decodeBase64Strict(candidate.ct, "envelope.ct");
+  } catch {
+    return false;
+  }
+  if (ctBytes.length < ENVELOPE_MIN_CT_BYTES) {
+    return false;
+  }
+
+  if (version === ENVELOPE_PQ_VERSION) {
+    if (candidate.alg !== PQ_E2EE_ALGORITHM) {
+      return false;
+    }
+    if (!isValidBase64String(candidate.pqCt, ENVELOPE_PQ_CT_MAX_CHARS)) {
+      return false;
+    }
+    let pqCtBytes: Buffer;
+    try {
+      pqCtBytes = decodeBase64Strict(candidate.pqCt, "envelope.pqCt");
+    } catch {
+      return false;
+    }
+    if (pqCtBytes.length !== ML_KEM_768_CIPHERTEXT_BYTES) {
+      return false;
+    }
+  }
+
   return true;
 }
 

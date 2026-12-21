@@ -1,27 +1,41 @@
 import assert from "node:assert/strict";
+import { createPrivateKey, randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 
 import {
   buildNodeRegistrationChallenge,
   computeInviteProof,
+  ENVELOPE_PQ_VERSION,
+  generateMlKem768KeyPair,
   generateNodeIdentity,
   generateX25519KeyPair,
   hashJoinToken,
+  ML_KEM_768_CIPHERTEXT_BYTES,
+  ML_KEM_768_PUBLIC_KEY_BYTES,
   openEnvelope,
+  openHybridPqEnvelope,
+  PQ_E2EE_ALGORITHM,
   sealEnvelope,
+  sealHybridPqEnvelope,
   signChallenge,
   verifyChallenge,
 } from "../src/crypto-envelope.ts";
-import type {
-  ErrorMessage,
-  HelloMessage,
-  PeerJoinedMessage,
-  PeerLeftMessage,
-  RegisteredMessage,
-  RelayE2eeMessage,
-  RelaySignalMessage,
-  RelayToPeerMessage,
+import {
+  isValidEncryptedEnvelopeShape,
+  type ErrorMessage,
+  type HelloMessage,
+  type PeerJoinedMessage,
+  type PeerLeftMessage,
+  type RegisteredMessage,
+  type RelayE2eeMessage,
+  type RelaySignalMessage,
+  type RelayToPeerMessage,
 } from "../src/protocol.ts";
+import {
+  buildRelayPairingUri,
+  parseRelayPairingUri,
+  PQ_E2EE_ALGORITHM as SHARED_PQ_E2EE_ALGORITHM,
+} from "../../../packages/shared/src/remote-transport.ts";
 import { createRelayServer, type EnvelopeForwardMeta } from "../src/server.ts";
 import { connectWebSocket, encodeFrame, WS_CLOSE, WS_OPCODE, type WsConnection } from "../src/ws.ts";
 
@@ -222,6 +236,207 @@ describe("crypto-envelope primitives", () => {
 
     const opened = openEnvelope(browserEnvelope, recipient.x25519PrivateKeyPem, aad);
     assert.deepEqual(new Uint8Array(opened), plaintext);
+  });
+
+  it("generates ML-KEM-768 keypairs, seals/opens v2 hybrid PQ envelopes, and rejects tampering or wrong keys", () => {
+    const pqKeys = generateMlKem768KeyPair();
+    assert.equal(Buffer.from(pqKeys.publicKeyB64, "base64").length, ML_KEM_768_PUBLIC_KEY_BYTES);
+    assert.equal(createPrivateKey(pqKeys.privateKeyPem).asymmetricKeyType, "ml-kem-768");
+
+    const recipient = generateNodeIdentity();
+    const other = generateNodeIdentity();
+    assert.equal(Buffer.from(recipient.mlKem768PublicKeyB64, "base64").length, ML_KEM_768_PUBLIC_KEY_BYTES);
+    assert.equal(createPrivateKey(recipient.mlKem768PrivateKeyPem).asymmetricKeyType, "ml-kem-768");
+    assert.equal(PQ_E2EE_ALGORITHM, SHARED_PQ_E2EE_ALGORITHM);
+
+    const plaintext = Buffer.from(JSON.stringify({ reading: "nursery-pq-sensor", bpm: 22 }), "utf8");
+    const aad = "req-pq-456";
+    const envelope = sealHybridPqEnvelope(
+      plaintext,
+      recipient.x25519PublicKeyB64,
+      recipient.mlKem768PublicKeyB64,
+      aad,
+    );
+
+    assert.equal(envelope.v, ENVELOPE_PQ_VERSION);
+    assert.equal(envelope.alg, PQ_E2EE_ALGORITHM);
+    assert.equal(Buffer.from(envelope.epk, "base64").length, 32);
+    assert.equal(Buffer.from(envelope.pqCt, "base64").length, ML_KEM_768_CIPHERTEXT_BYTES);
+    assert.equal(Buffer.from(envelope.iv, "base64").length, 12);
+    assert.ok(Buffer.from(envelope.ct, "base64").length >= 16);
+    assert.equal(isValidEncryptedEnvelopeShape(envelope), true);
+
+    const decrypted = openHybridPqEnvelope(
+      envelope,
+      recipient.x25519PrivateKeyPem,
+      recipient.mlKem768PrivateKeyPem,
+      aad,
+    );
+    assert.deepEqual(decrypted, plaintext);
+
+    // Roundtrip without AAD and with base64url-encoded public keys/fields
+    const x25519B64Url = Buffer.from(recipient.x25519PublicKeyB64, "base64").toString("base64url");
+    const mlKemB64Url = Buffer.from(recipient.mlKem768PublicKeyB64, "base64").toString("base64url");
+    const noAadEnvelope = sealHybridPqEnvelope("pq-no-aad-payload", x25519B64Url, mlKemB64Url);
+    const b64UrlEnvelope = {
+      v: 2 as const,
+      alg: PQ_E2EE_ALGORITHM,
+      epk: Buffer.from(noAadEnvelope.epk, "base64").toString("base64url"),
+      pqCt: Buffer.from(noAadEnvelope.pqCt, "base64").toString("base64url"),
+      iv: Buffer.from(noAadEnvelope.iv, "base64").toString("base64url"),
+      ct: Buffer.from(noAadEnvelope.ct, "base64").toString("base64url"),
+    };
+    assert.equal(isValidEncryptedEnvelopeShape(b64UrlEnvelope), true);
+    assert.equal(
+      openHybridPqEnvelope(b64UrlEnvelope, recipient.x25519PrivateKeyPem, recipient.mlKem768PrivateKeyPem).toString("utf8"),
+      "pq-no-aad-payload",
+    );
+
+    // Tampered pqCt must throw
+    const badPqCt = Buffer.from(envelope.pqCt, "base64");
+    badPqCt[0] ^= 0x01;
+    assert.throws(() =>
+      openHybridPqEnvelope(
+        { ...envelope, pqCt: badPqCt.toString("base64") },
+        recipient.x25519PrivateKeyPem,
+        recipient.mlKem768PrivateKeyPem,
+        aad,
+      ),
+    );
+
+    // Tampered epk must throw
+    const badEpk = Buffer.from(envelope.epk, "base64");
+    badEpk[0] ^= 0x01;
+    assert.throws(() =>
+      openHybridPqEnvelope(
+        { ...envelope, epk: badEpk.toString("base64") },
+        recipient.x25519PrivateKeyPem,
+        recipient.mlKem768PrivateKeyPem,
+        aad,
+      ),
+    );
+
+    // Tampered IV must throw
+    const badIv = Buffer.from(envelope.iv, "base64");
+    badIv[0] ^= 0x01;
+    assert.throws(() =>
+      openHybridPqEnvelope(
+        { ...envelope, iv: badIv.toString("base64") },
+        recipient.x25519PrivateKeyPem,
+        recipient.mlKem768PrivateKeyPem,
+        aad,
+      ),
+    );
+
+    // Tampered ciphertext and auth tag must throw
+    const badCt = Buffer.from(envelope.ct, "base64");
+    badCt[0] ^= 0xff;
+    assert.throws(() =>
+      openHybridPqEnvelope(
+        { ...envelope, ct: badCt.toString("base64") },
+        recipient.x25519PrivateKeyPem,
+        recipient.mlKem768PrivateKeyPem,
+        aad,
+      ),
+    );
+    const badTag = Buffer.from(envelope.ct, "base64");
+    badTag[badTag.length - 1] ^= 0x80;
+    assert.throws(() =>
+      openHybridPqEnvelope(
+        { ...envelope, ct: badTag.toString("base64") },
+        recipient.x25519PrivateKeyPem,
+        recipient.mlKem768PrivateKeyPem,
+        aad,
+      ),
+    );
+
+    // Wrong or missing AAD must throw
+    assert.throws(() =>
+      openHybridPqEnvelope(envelope, recipient.x25519PrivateKeyPem, recipient.mlKem768PrivateKeyPem, "wrong-aad"),
+    );
+    assert.throws(() =>
+      openHybridPqEnvelope(envelope, recipient.x25519PrivateKeyPem, recipient.mlKem768PrivateKeyPem),
+    );
+
+    // Wrong X25519 key (with correct ML-KEM-768 key) must throw
+    assert.throws(() =>
+      openHybridPqEnvelope(envelope, other.x25519PrivateKeyPem, recipient.mlKem768PrivateKeyPem, aad),
+    );
+
+    // Wrong ML-KEM-768 key (with correct X25519 key) must throw
+    assert.throws(() =>
+      openHybridPqEnvelope(envelope, recipient.x25519PrivateKeyPem, other.mlKem768PrivateKeyPem, aad),
+    );
+
+    // Envelope shape validator rejects invalid v2 envelopes and oversized/extra fields
+    assert.equal(isValidEncryptedEnvelopeShape({ ...envelope, alg: "invalid-alg" }), false);
+    assert.equal(
+      isValidEncryptedEnvelopeShape({ ...envelope, pqCt: Buffer.alloc(1087).toString("base64") }),
+      false,
+    );
+    assert.equal(
+      isValidEncryptedEnvelopeShape({ ...envelope, ct: Buffer.alloc(15).toString("base64") }),
+      false,
+    );
+    assert.equal(
+      isValidEncryptedEnvelopeShape({ ...envelope, extra: "x".repeat(4096) }),
+      false,
+    );
+
+    // Shared pairing URI supports optional pqpk while remaining backwards-compatible without it
+    const nodeHexId = "0123456789abcdef";
+    const inviteId = "inv_pq_test_01";
+    const joinSecret = randomBytes(16).toString("hex");
+    const uriWithoutPq = buildRelayPairingUri({
+      scheme: "cunea-relay",
+      relayUrl: "wss://relay.example/ws",
+      nodeId: nodeHexId,
+      nodeX25519PublicKey: x25519B64Url,
+      inviteId,
+      joinSecret,
+    });
+    const parsedWithoutPq = parseRelayPairingUri(uriWithoutPq);
+    assert.ok(parsedWithoutPq);
+    assert.equal("nodeMlKem768PublicKey" in parsedWithoutPq, false);
+
+    const uriWithPq = buildRelayPairingUri({
+      scheme: "cunea-relay",
+      relayUrl: "wss://relay.example/ws",
+      nodeId: nodeHexId,
+      nodeX25519PublicKey: x25519B64Url,
+      nodeMlKem768PublicKey: mlKemB64Url,
+      inviteId,
+      joinSecret,
+    });
+    assert.ok(uriWithPq.includes(`pqpk=${mlKemB64Url}`));
+    const parsedWithPq = parseRelayPairingUri(uriWithPq);
+    assert.deepEqual(parsedWithPq, {
+      scheme: "cunea-relay",
+      relayUrl: "wss://relay.example/ws",
+      nodeId: nodeHexId,
+      nodeX25519PublicKey: x25519B64Url,
+      nodeMlKem768PublicKey: mlKemB64Url,
+      inviteId,
+      joinSecret,
+    });
+
+    // Reject malformed, truncated, non-canonical, or duplicate pqpk
+    assert.equal(parseRelayPairingUri(`${uriWithoutPq}&pqpk=short`), null);
+    assert.equal(parseRelayPairingUri(`${uriWithoutPq}&pqpk=${"A".repeat(1578)}B`), null);
+    assert.equal(parseRelayPairingUri(`${uriWithPq}&pqpk=${mlKemB64Url}`), null);
+    assert.throws(
+      () =>
+        buildRelayPairingUri({
+          scheme: "cunea-relay",
+          relayUrl: "wss://relay.example/ws",
+          nodeId: nodeHexId,
+          nodeX25519PublicKey: x25519B64Url,
+          nodeMlKem768PublicKey: "invalid-pqpk",
+          inviteId,
+          joinSecret,
+        }),
+      TypeError,
+    );
   });
 });
 
@@ -730,6 +945,152 @@ describe("cunea blind E2EE relay server", () => {
 
       allowedClient.close();
       await allowedClient.waitClose();
+      nodePeer.close();
+      await nodePeer.waitClose();
+    } finally {
+      await relay.close();
+    }
+  });
+
+  it("blindly forwards v2 post-quantum hybrid E2EE envelopes bidirectionally and rejects malformed v2 envelopes", async () => {
+    const forwardedMeta: EnvelopeForwardMeta[] = [];
+    const relay = createRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      onEnvelopeForwarded: (meta) => forwardedMeta.push(meta),
+    });
+    const info = await relay.listen();
+
+    try {
+      const nodeIdentity = generateNodeIdentity();
+      const clientX25519 = generateX25519KeyPair();
+      const clientMlKem = generateMlKem768KeyPair();
+      const allowlistHash = hashJoinToken("pq-hybrid-client-token");
+
+      const { peer: nodePeer, hello: nodeHello } = await openPeer(info.wsUrl);
+      nodePeer.send({
+        type: "register_node",
+        nodeId: nodeIdentity.nodeId,
+        ed25519PublicKey: nodeIdentity.ed25519PublicKeyB64,
+        x25519PublicKey: nodeIdentity.x25519PublicKeyB64,
+        signature: signChallenge(
+          buildNodeRegistrationChallenge(nodeHello.nonce, nodeIdentity.nodeId),
+          nodeIdentity.ed25519PrivateKeyPem,
+        ),
+        allowedClientHashes: [allowlistHash],
+      });
+      assert.equal((await nodePeer.next()).type, "registered");
+
+      const { peer: clientPeer } = await openPeer(info.wsUrl);
+      clientPeer.send({
+        type: "connect_client",
+        nodeId: nodeIdentity.nodeId,
+        clientId: "client-pq",
+        clientX25519PublicKey: clientX25519.publicKeyB64,
+        joinTokenHash: allowlistHash,
+      });
+      assert.equal((await clientPeer.next()).type, "registered");
+      assert.equal((await clientPeer.next()).type, "peer_joined");
+      assert.equal((await nodePeer.next()).type, "peer_joined");
+
+      // Client seals v2 PQ-hybrid request -> relay forwards blindly -> node opens
+      const reqSecretMarker = "PQ_HYBRID_NURSERY_REQUEST_77";
+      const reqPayload = JSON.stringify({ method: "GET", path: "/api/snapshot", marker: reqSecretMarker });
+      const reqEnvelope = sealHybridPqEnvelope(
+        reqPayload,
+        nodeIdentity.x25519PublicKeyB64,
+        nodeIdentity.mlKem768PublicKeyB64,
+        "req_pq_01",
+      );
+
+      clientPeer.send({
+        type: "e2ee",
+        to: nodeIdentity.nodeId,
+        requestId: "req_pq_01",
+        envelope: reqEnvelope,
+      });
+
+      const nodeReceived = (await nodePeer.next()) as RelayE2eeMessage;
+      assert.equal(nodeReceived.type, "e2ee");
+      assert.equal(nodeReceived.from, "client-pq");
+      assert.equal(nodeReceived.requestId, "req_pq_01");
+      assert.equal(nodeReceived.envelope.v, ENVELOPE_PQ_VERSION);
+      assert.equal(nodeReceived.envelope.alg, PQ_E2EE_ALGORITHM);
+      assert.equal(nodeReceived.envelope.pqCt, reqEnvelope.pqCt);
+
+      // Blindness check on raw wire frame
+      const rawNodeFrame = nodePeer.rawFrames[nodePeer.rawFrames.length - 1] ?? "";
+      assert.equal(rawNodeFrame.includes(reqSecretMarker), false);
+      assert.equal(rawNodeFrame.includes("/api/snapshot"), false);
+
+      const openedReq = openHybridPqEnvelope(
+        nodeReceived.envelope,
+        nodeIdentity.x25519PrivateKeyPem,
+        nodeIdentity.mlKem768PrivateKeyPem,
+        "req_pq_01",
+      ).toString("utf8");
+      assert.equal(openedReq, reqPayload);
+
+      // Node seals v2 PQ-hybrid response -> relay forwards blindly -> client opens
+      const resSecretMarker = "PQ_HYBRID_NURSERY_RESPONSE_88";
+      const resPayload = JSON.stringify({ ok: true, telemetry: resSecretMarker });
+      const resEnvelope = sealHybridPqEnvelope(
+        resPayload,
+        clientX25519.publicKeyB64,
+        clientMlKem.publicKeyB64,
+        "req_pq_01",
+      );
+
+      nodePeer.send({
+        type: "e2ee",
+        to: "client-pq",
+        requestId: "req_pq_01",
+        envelope: resEnvelope,
+      });
+
+      const clientReceived = (await clientPeer.next()) as RelayE2eeMessage;
+      assert.equal(clientReceived.type, "e2ee");
+      assert.equal(clientReceived.from, nodeIdentity.nodeId);
+      assert.equal(clientReceived.requestId, "req_pq_01");
+      assert.equal(clientReceived.envelope.v, ENVELOPE_PQ_VERSION);
+      assert.equal(clientReceived.envelope.alg, PQ_E2EE_ALGORITHM);
+
+      const rawClientFrame = clientPeer.rawFrames[clientPeer.rawFrames.length - 1] ?? "";
+      assert.equal(rawClientFrame.includes(resSecretMarker), false);
+
+      const openedRes = openHybridPqEnvelope(
+        clientReceived.envelope,
+        clientX25519.privateKeyPem,
+        clientMlKem.privateKeyPem,
+        "req_pq_01",
+      ).toString("utf8");
+      assert.equal(openedRes, resPayload);
+
+      assert.equal(forwardedMeta.length, 2);
+
+      // Malformed v2 envelopes are rejected by relay schema validation
+      clientPeer.send({
+        type: "e2ee",
+        to: nodeIdentity.nodeId,
+        requestId: "req_pq_bad_alg",
+        envelope: { ...reqEnvelope, alg: "x25519-only" },
+      });
+      const badAlgErr = (await clientPeer.next()) as ErrorMessage;
+      assert.equal(badAlgErr.type, "error");
+      assert.equal(badAlgErr.code, "INVALID_MESSAGE");
+
+      clientPeer.send({
+        type: "e2ee",
+        to: nodeIdentity.nodeId,
+        requestId: "req_pq_bad_ct",
+        envelope: { ...reqEnvelope, pqCt: Buffer.alloc(64).toString("base64") },
+      });
+      const badPqCtErr = (await clientPeer.next()) as ErrorMessage;
+      assert.equal(badPqCtErr.type, "error");
+      assert.equal(badPqCtErr.code, "INVALID_MESSAGE");
+
+      clientPeer.close();
+      await clientPeer.waitClose();
       nodePeer.close();
       await nodePeer.waitClose();
     } finally {

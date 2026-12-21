@@ -13,7 +13,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { openTransportEnvelope, sealTransportEnvelope } from './remote-transport.ts';
+import {
+  ML_KEM_768_PUBLIC_KEY_BYTES,
+  ML_KEM_768_SPKI_PREFIX,
+  openTransportEnvelope,
+  sealHybridTransportEnvelope,
+  sealTransportEnvelope,
+} from './remote-transport.ts';
 import type { E2eeEnvelope } from './remote-transport.ts';
 
 export const FAMILY_FRAME_STORE_FILENAME = 'family-frames.json';
@@ -35,6 +41,7 @@ export interface PairedFamilyFrame {
   id: string;
   label: string;
   x25519PublicKey: string;
+  mlKem768PublicKey?: string;
   pairedAt: string;
   autoSyncDaily: boolean;
   lastSyncedAt: string | null;
@@ -71,7 +78,12 @@ export interface FrameMediaPayload {
 export interface PairFamilyFrameInput {
   label: string;
   x25519PublicKey: string;
+  mlKem768PublicKey?: string;
   autoSyncDaily?: boolean;
+}
+
+export interface OpenFrameDeliveryOptions {
+  mlKem768PrivateKey?: string | KeyObject;
 }
 
 export interface SealMediaForFramesInput {
@@ -182,6 +194,42 @@ function validateX25519PublicKey(rawKey: string): string {
   return key;
 }
 
+function validateMlKem768PublicKey(rawKey: string): string {
+  if (typeof rawKey !== 'string') {
+    throw new TypeError('mlKem768PublicKey must be a base64url string.');
+  }
+  const key = rawKey.trim();
+  if (!key || !B64URL_RE.test(key)) {
+    throw new TypeError('Invalid mlKem768PublicKey base64url encoding.');
+  }
+  const decoded = Buffer.from(key, 'base64url');
+  if (decoded.length !== ML_KEM_768_PUBLIC_KEY_BYTES || decoded.toString('base64url') !== key) {
+    throw new TypeError(
+      `mlKem768PublicKey must be a canonical base64url-encoded ${ML_KEM_768_PUBLIC_KEY_BYTES}-byte key.`,
+    );
+  }
+  const keyObject = createPublicKey({
+    key: Buffer.concat([ML_KEM_768_SPKI_PREFIX, decoded]),
+    format: 'der',
+    type: 'spki',
+  });
+  if (keyObject.asymmetricKeyType !== 'ml-kem-768') {
+    throw new TypeError('Invalid ML-KEM-768 public key.');
+  }
+  return key;
+}
+
+function resolveOptionalMlKemPrivateKey(
+  input?: string | KeyObject | OpenFrameDeliveryOptions,
+): string | KeyObject | undefined {
+  if (input === undefined) return undefined;
+  if (typeof input === 'string') return input;
+  if (typeof input === 'object' && input !== null && 'mlKem768PrivateKey' in input) {
+    return (input as OpenFrameDeliveryOptions).mlKem768PrivateKey;
+  }
+  return input as KeyObject;
+}
+
 function validateCleanText(
   value: unknown,
   fieldName: string,
@@ -244,10 +292,15 @@ function parseStoredState(raw: unknown): StoredFamilyFrameState {
       throw new Error('Corrupt family frame entry.');
     }
     const f = entry as Partial<PairedFamilyFrame>;
+    const mlKem768PublicKey =
+      f.mlKem768PublicKey !== undefined
+        ? validateMlKem768PublicKey(String(f.mlKem768PublicKey))
+        : undefined;
     return {
       id: validateCleanText(f.id, 'frame.id', MAX_ITEM_ID_LENGTH),
       label: validateCleanText(f.label, 'frame.label', MAX_LABEL_LENGTH),
       x25519PublicKey: validateX25519PublicKey(String(f.x25519PublicKey ?? '')),
+      ...(mlKem768PublicKey !== undefined && { mlKem768PublicKey }),
       pairedAt: validateCleanText(f.pairedAt, 'frame.pairedAt', 64),
       autoSyncDaily: Boolean(f.autoSyncDaily),
       lastSyncedAt: f.lastSyncedAt === null ? null : validateCleanText(f.lastSyncedAt, 'frame.lastSyncedAt', 64),
@@ -277,14 +330,22 @@ function parseStoredState(raw: unknown): StoredFamilyFrameState {
 }
 
 /**
- * Opens and parses an E2EE `SealedFrameDelivery` using the recipient frame's X25519 private key.
+ * Opens and parses an E2EE `SealedFrameDelivery` (`v: 1` or `v: 2` hybrid PQ) using the recipient frame's
+ * X25519 private key (and ML-KEM-768 private key for `v: 2` envelopes).
  * Throws if the key does not match, the envelope was tampered with, or the payload is malformed.
  */
 export function openFrameDelivery(
   delivery: SealedFrameDelivery,
   recipientX25519PrivateKey: string | KeyObject,
+  recipientMlKem768PrivateKey?: string | KeyObject | OpenFrameDeliveryOptions,
 ): FrameMediaPayload {
-  const plaintext = openTransportEnvelope(delivery.envelope, recipientX25519PrivateKey);
+  const mlKemPrivateKey = resolveOptionalMlKemPrivateKey(recipientMlKem768PrivateKey);
+  const plaintext = openTransportEnvelope(
+    delivery.envelope,
+    recipientX25519PrivateKey,
+    undefined,
+    mlKemPrivateKey,
+  );
   const parsed = JSON.parse(plaintext.toString('utf8')) as Partial<FrameMediaPayload>;
   if (
     !parsed ||
@@ -365,6 +426,10 @@ export class FamilyFrameStore {
     }
     const label = validateCleanText(input.label, 'label', MAX_LABEL_LENGTH);
     const x25519PublicKey = validateX25519PublicKey(input.x25519PublicKey);
+    const mlKem768PublicKey =
+      input.mlKem768PublicKey !== undefined
+        ? validateMlKem768PublicKey(input.mlKem768PublicKey)
+        : undefined;
 
     for (const existing of this.#frames.values()) {
       if (existing.x25519PublicKey === x25519PublicKey) {
@@ -376,6 +441,7 @@ export class FamilyFrameStore {
       id: `frame_${randomBytes(8).toString('hex')}`,
       label,
       x25519PublicKey,
+      ...(mlKem768PublicKey !== undefined && { mlKem768PublicKey }),
       pairedAt: new Date(this.#now()).toISOString(),
       autoSyncDaily: input.autoSyncDaily ?? true,
       lastSyncedAt: null,
@@ -490,7 +556,13 @@ export class FamilyFrameStore {
     const deliveredFrameIds: string[] = [];
 
     for (const frame of targetFrames) {
-      const envelope = sealTransportEnvelope(serializedPayload, frame.x25519PublicKey);
+      const envelope = frame.mlKem768PublicKey
+        ? sealHybridTransportEnvelope(
+            serializedPayload,
+            frame.x25519PublicKey,
+            frame.mlKem768PublicKey,
+          )
+        : sealTransportEnvelope(serializedPayload, frame.x25519PublicKey);
       deliveries.push({
         deliveryId: `del_${randomUUID()}`,
         frameId: frame.id,

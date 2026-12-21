@@ -28,14 +28,23 @@ export interface RelayInvite {
   nodeId: string;
   relayUrl: string;
   nodeX25519PublicKey: string;
+  nodeMlKem768PublicKey?: string;
   joinSecret: string;
   expiresAt: string;
   pairingUri: string;
 }
 
+export const PQ_E2EE_ALGORITHM = 'x25519-ml-kem-768-aes-256-gcm' as const;
+
 export interface RemoteTransportStatus {
   nodeId: string;
   nodeX25519PublicKey: string;
+  nodeMlKem768PublicKey?: string;
+  pqE2ee?: {
+    enabled: boolean;
+    algorithm: typeof PQ_E2EE_ALGORITHM;
+    standard: 'NIST FIPS 203';
+  };
   activeFlavors: TransportFlavor[];
   preferredOrder: TransportFlavor[];
   endpoints: TransportEndpoint[];
@@ -60,12 +69,23 @@ export interface RemoteTransportStatus {
   };
 }
 
-export interface E2eeEnvelope {
+export interface E2eeEnvelopeV1 {
   v: 1;
   epk: string;
   iv: string;
   ct: string;
 }
+
+export interface E2eeEnvelopeV2 {
+  v: 2;
+  alg: typeof PQ_E2EE_ALGORITHM;
+  epk: string;
+  pqCt: string;
+  iv: string;
+  ct: string;
+}
+
+export type E2eeEnvelope = E2eeEnvelopeV1 | E2eeEnvelopeV2;
 
 export type RelayPairingScheme = 'cunea-relay' | 'cunea-relay';
 
@@ -74,6 +94,7 @@ export interface ParsedRelayPairingUri {
   relayUrl: string;
   nodeId: string;
   nodeX25519PublicKey: string;
+  nodeMlKem768PublicKey?: string;
   inviteId: string;
   joinSecret: string;
 }
@@ -82,6 +103,8 @@ const VALID_FLAVORS = new Set<TransportFlavor>(DEFAULT_TRANSPORT_ORDER);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const NODE_ID_RE = /^[a-f0-9]{16,64}$/;
 const X25519_B64URL_RE = /^[A-Za-z0-9_-]{43}$/;
+// Canonical base64url for 1184 bytes (394 * 3 + 2 -> 394 * 4 + 3 = 1579 chars; last 2 unused bits must be 00).
+const ML_KEM_768_B64URL_RE = /^[A-Za-z0-9_-]{1578}[AEIMQUYcgkosw048]$/;
 const INVITE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const JOIN_SECRET_RE = /^[A-Za-z0-9_-]{16,256}$/;
 const CONTROL_OR_SPACE_RE = /[\u0000-\u0020\u007f]/;
@@ -200,6 +223,7 @@ export function buildRelayPairingUri(params: {
   relayUrl: string;
   nodeId: string;
   nodeX25519PublicKey: string;
+  nodeMlKem768PublicKey?: string;
   inviteId: string;
   joinSecret: string;
 }): string {
@@ -213,6 +237,9 @@ export function buildRelayPairingUri(params: {
   }
   if (!X25519_B64URL_RE.test(params.nodeX25519PublicKey)) {
     throw new TypeError('Invalid node X25519 public key.');
+  }
+  if (params.nodeMlKem768PublicKey !== undefined && !ML_KEM_768_B64URL_RE.test(params.nodeMlKem768PublicKey)) {
+    throw new TypeError('Invalid node ML-KEM-768 public key.');
   }
   if (!INVITE_ID_RE.test(params.inviteId)) {
     throw new TypeError('Invalid relay inviteId.');
@@ -228,6 +255,9 @@ export function buildRelayPairingUri(params: {
     invite: params.inviteId,
     secret: params.joinSecret,
   });
+  if (params.nodeMlKem768PublicKey !== undefined) {
+    query.set('pqpk', params.nodeMlKem768PublicKey);
+  }
   return `${scheme}://pair?${query.toString()}`;
 }
 
@@ -250,6 +280,10 @@ export function parseRelayPairingUri(uri: string): ParsedRelayPairingUri | null 
     if (query.getAll(key).length !== 1) return null;
   }
 
+  const pqpkValues = query.getAll('pqpk');
+  if (pqpkValues.length > 1) return null;
+  const nodeMlKem768PublicKey = pqpkValues.length === 1 ? pqpkValues[0] : undefined;
+
   const rawRelay = query.get('relay')!;
   const nodeId = query.get('node')!;
   const nodeX25519PublicKey = query.get('pk')!;
@@ -259,6 +293,7 @@ export function parseRelayPairingUri(uri: string): ParsedRelayPairingUri | null 
   if (
     !NODE_ID_RE.test(nodeId) ||
     !X25519_B64URL_RE.test(nodeX25519PublicKey) ||
+    (nodeMlKem768PublicKey !== undefined && !ML_KEM_768_B64URL_RE.test(nodeMlKem768PublicKey)) ||
     !INVITE_ID_RE.test(inviteId) ||
     !JOIN_SECRET_RE.test(joinSecret)
   ) {
@@ -272,7 +307,7 @@ export function parseRelayPairingUri(uri: string): ParsedRelayPairingUri | null 
     return null;
   }
 
-  return {
+  const parsed: ParsedRelayPairingUri = {
     scheme,
     relayUrl,
     nodeId,
@@ -280,4 +315,8 @@ export function parseRelayPairingUri(uri: string): ParsedRelayPairingUri | null 
     inviteId,
     joinSecret,
   };
+  if (nodeMlKem768PublicKey !== undefined) {
+    parsed.nodeMlKem768PublicKey = nodeMlKem768PublicKey;
+  }
+  return parsed;
 }
