@@ -58,18 +58,101 @@ jobs:
       - name: Free runner disk space for Buildroot
         if: env.SKIP != '1'
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost || true
           df -h
 
-      - name: Build reproducible Slim-Thingino image in Ubuntu 24.04 container
+      - name: Install Thingino Buildroot prerequisites
         if: env.SKIP != '1'
-        run: make -C firmware BOARD="${{ matrix.board }}" docker-build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            bc \
+            bison \
+            build-essential \
+            bzip2 \
+            ca-certificates \
+            ccache \
+            cmake \
+            cpio \
+            curl \
+            dialog \
+            dosfstools \
+            file \
+            flex \
+            gawk \
+            git \
+            jq \
+            libcrypt-dev \
+            libgmp-dev \
+            libncurses-dev \
+            libssl-dev \
+            libusb-1.0-0-dev \
+            lzop \
+            m4 \
+            make \
+            mtools \
+            nano \
+            nodejs \
+            npm \
+            p7zip-full \
+            parted \
+            patch \
+            perl \
+            procps \
+            python3 \
+            python3-dev \
+            python3-gmpy2 \
+            python3-jsonschema \
+            python3-setuptools \
+            ripgrep \
+            rsync \
+            shfmt \
+            swig \
+            tzdata \
+            u-boot-tools \
+            unzip \
+            vim-tiny \
+            wget \
+            whiptail \
+            xxd \
+            xz-utils
+
+      - name: Cache Buildroot downloads and ccache
+        if: env.SKIP != '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            firmware/.build/dl
+            ~/.buildroot-ccache
+          key: slim-thingino-${{ runner.arch }}-${{ hashFiles('firmware/UPSTREAM_PIN', 'firmware/configs/slim-cunea.fragment') }}-${{ matrix.board }}
+          restore-keys: |
+            slim-thingino-${{ runner.arch }}-${{ hashFiles('firmware/UPSTREAM_PIN') }}-
+            slim-thingino-${{ runner.arch }}-
+
+      - name: Build reproducible Slim-Thingino image
+        if: env.SKIP != '1'
+        env:
+          TZ: UTC
+          TERM: linux
+          FORCE_UNSAFE_CONFIGURE: '1'
+          CCACHE_MAXSIZE: '1G'
+        run: |
+          git config --global --add safe.directory '*'
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          make -C firmware BOARD="${{ matrix.board }}" build
 
       - name: Generate SHA-256 checksums
         if: env.SKIP != '1'
         run: |
           cd firmware/out
-          sha256sum cunea-slim-${{ matrix.board }}.bin > "cunea-slim-${{ matrix.board }}.bin.sha256"
+          test -s "cunea-slim-${{ matrix.board }}.bin"
+          sha256sum "cunea-slim-${{ matrix.board }}.bin" > "cunea-slim-${{ matrix.board }}.bin.sha256"
           ls -lh
 
       - name: Upload firmware artifact

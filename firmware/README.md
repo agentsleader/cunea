@@ -23,7 +23,7 @@ Already running stock Thingino on a Wyze Cam v4? Apply all Cunea Slim-Thingino d
 firmware/scripts/convert-camera.sh camera.local
 ```
 
-This atomically installs `/var/www/x/cunea-pair.cgi`, `/usr/sbin/cunea-pair-button`, `/etc/init.d/S96cunea-p2p`, `/etc/init.d/S97cunea-firstboot`, and `/etc/mdns.d/cunea-eye.service`, wires the 2-second SETUP button hold (backing up `/etc/thingino-button.conf` once), patches `/var/www/x/session.sh` against cookie path traversal, hides all Thingino OSD watermarks via `raptorctl`, and persists `/etc/raptor.conf`.
+This atomically installs `/var/www/x/cunea-pair.cgi`, `/var/www/x/cunea-ota.cgi`, `/usr/sbin/cunea-pair-button`, `/etc/init.d/S96cunea-p2p`, `/etc/init.d/S97cunea-firstboot`, and `/etc/mdns.d/cunea-eye.service`, wires the 2-second SETUP button hold (backing up `/etc/thingino-button.conf` once), patches `/var/www/x/session.sh` against cookie path traversal, hides all Thingino OSD watermarks via `raptorctl`, and persists `/etc/raptor.conf`.
 
 ### Option 2: Build a Full Reproducible Slim-Thingino Image
 
@@ -58,6 +58,7 @@ firmware/scripts/make-firstboot-env.sh --hostname nursery-cam --ssid example-ssi
 ## What Is Baked In By Default
 
 - **2-Second Physical Button Pairing (`/x/cunea-pair.cgi`):** Hold SETUP for 2 seconds to open a single-use, atomic 30-second claim window. Accepts strictly validated RFC1918/link-local IPv4 and IPv6 LAN (`FE80/10`, `FC00/7`) clients only; mints a `0600` 64-hex API key. Preserves upstream 5s Wi-Fi reset and 20s factory reset holds.
+- **1-Click In-App Authenticated OTA Updates (`/x/cunea-ota.cgi`):** Requires both private LAN source (`FE80/10`, `FC00/7`, RFC1918/link-local) and the camera's `X-API-Key` matching `/etc/thingino-api.key`. Supports `GET /x/cunea-ota.cgi?info=1` for hardware/version discovery and `POST /x/cunea-ota.cgi?sha256=<64hex>&board=<board>` for strict hardware-board matching (`409` on mismatch), size-bounded staging, exact SHA-256 verification before flashing, and clean local flash execution (`202 Accepted`) via `sysupgrade -x`, `mtd_write`, or BusyBox `flashcp` from tmpfs — with zero outbound auto-update checks.
 - **Zero-Watermark OSD:** `post-build.sh` and `S97cunea-firstboot` hide `logo`, `camera`, `uptime`, and `timestamp` OSD elements while keeping Raptor's ROD renderer enabled so **Privacy Mode** continues to work.
 - **Local Discovery (`_cunea-eye._tcp`):** Advertised automatically via `/etc/mdns.d/cunea-eye.service` alongside `_thingino._tcp` and RTSP/RTSPS.
 - **Optional Camera-Direct P2P (`S96cunea-p2p`):** Disabled by default (`lan-only` / zero outbound traffic) until explicitly enabled via `/etc/cunea-p2p.conf`.

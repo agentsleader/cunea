@@ -36,6 +36,7 @@ BOARD_NAME="${CAMERA:-${BOARD:-$DEFAULT_BOARD}}"
 for exec_rel in \
     var/www/x/cunea-pair.cgi \
     var/www/x/cunea-p2p.cgi \
+    var/www/x/cunea-ota.cgi \
     usr/sbin/cunea-pair-button \
     usr/sbin/cunea-p2p-agent.sh \
     etc/init.d/S96cunea-p2p \

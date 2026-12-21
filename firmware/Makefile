@@ -12,9 +12,14 @@ HOST ?= camera.local
 BUILD_ROOT ?= $(FIRMWARE_DIR)/.build
 UPSTREAM_DIR ?= $(BUILD_ROOT)/thingino-firmware
 USER_STAGE_DIR ?= $(BUILD_ROOT)/user-stage
+BR2_DL_DIR ?= $(BUILD_ROOT)/dl
 OUT_DIR ?= $(FIRMWARE_DIR)/out
 DOCKER_IMAGE ?= cunea-slim-thingino-builder:ubuntu24.04
 SOURCE_DATE_EPOCH ?= 1765065600
+HOST_UID := $(shell id -u)
+HOST_GID := $(shell id -g)
+BUILDER_UID ?= $(if $(filter 0,$(HOST_UID)),1001,$(HOST_UID))
+BUILDER_GID ?= $(if $(filter 0,$(HOST_GID)),1001,$(HOST_GID))
 
 export SOURCE_DATE_EPOCH
 
@@ -43,6 +48,7 @@ verify-overlay:
 		board/cunea/post-build.sh \
 		rootfs-overlay/var/www/x/cunea-pair.cgi \
 		rootfs-overlay/var/www/x/cunea-p2p.cgi \
+		rootfs-overlay/var/www/x/cunea-ota.cgi \
 		rootfs-overlay/usr/sbin/cunea-pair-button \
 		rootfs-overlay/usr/sbin/cunea-p2p-agent.sh \
 		rootfs-overlay/etc/init.d/S96cunea-p2p \
@@ -76,7 +82,8 @@ fetch-upstream:
 	fi; \
 	git -C "$(UPSTREAM_DIR)" fetch --tags origin; \
 	git -C "$(UPSTREAM_DIR)" checkout --force "$(UPSTREAM_COMMIT)"; \
-	git -C "$(UPSTREAM_DIR)" submodule update --init --recursive; \
+	git -C "$(UPSTREAM_DIR)" submodule update --init --recursive --depth 1 \
+		|| git -C "$(UPSTREAM_DIR)" submodule update --init --recursive; \
 	actual=$$(git -C "$(UPSTREAM_DIR)" rev-parse --short=7 HEAD); \
 	case "$$actual" in \
 		$(UPSTREAM_COMMIT)*) ;; \
@@ -92,34 +99,51 @@ build: verify-overlay fetch-upstream
 	done; \
 	[ "$$supported" -eq 1 ] || { printf 'ERROR: Unsupported BOARD=%s (supported: %s)\n' "$(BOARD)" "$(SUPPORTED_BOARDS)" >&2; exit 2; }; \
 	rm -rf "$(USER_STAGE_DIR)"; \
-	mkdir -p "$(USER_STAGE_DIR)/common" "$(OUT_DIR)"; \
+	mkdir -p "$(USER_STAGE_DIR)/common" "$(BR2_DL_DIR)" "$(BUILD_ROOT)/output/$(BOARD)" "$(OUT_DIR)"; \
 	sed \
 		-e 's|\$$(BR2_EXTERNAL_CUNEA_SLIM_THINGINO_PATH)|$(FIRMWARE_DIR)|g' \
 		"$(FIRMWARE_DIR)/configs/slim-cunea.fragment" >"$(USER_STAGE_DIR)/common/local.fragment"; \
-	$(MAKE) -C "$(UPSTREAM_DIR)" \
+	TZ=UTC TERM=linux $(MAKE) -C "$(UPSTREAM_DIR)" \
 		WORKFLOW=1 \
 		CAMERA="$(BOARD)" \
 		THINGINO_USER_DIR="$(USER_STAGE_DIR)" \
+		THINGINO_OUTPUT_DIR="$(BUILD_ROOT)/output/$(BOARD)" \
+		BR2_DL_DIR="$(BR2_DL_DIR)" \
 		SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" \
 		fast; \
-	image=$$(find "$(UPSTREAM_DIR)/output" -path "*/images/thingino-$(BOARD).bin" | head -n 1); \
-	if [ -n "$$image" ] && [ -f "$$image" ]; then \
-		cp -f "$$image" "$(OUT_DIR)/cunea-slim-$(BOARD).bin"; \
-		printf 'Built firmware image: %s\n' "$(OUT_DIR)/cunea-slim-$(BOARD).bin"; \
-	fi
+	image="$(BUILD_ROOT)/output/$(BOARD)/images/thingino-$(BOARD).bin"; \
+	if [ ! -f "$$image" ]; then \
+		image=$$(find "$(BUILD_ROOT)/output" "$(UPSTREAM_DIR)/output" -type f -name "thingino-$(BOARD).bin" ! -name "*-update.bin" 2>/dev/null | head -n 1); \
+	fi; \
+	if [ -z "$$image" ] || [ ! -f "$$image" ]; then \
+		printf 'ERROR: Firmware image thingino-%s.bin not found after build.\n' "$(BOARD)" >&2; \
+		find "$(BUILD_ROOT)/output" "$(UPSTREAM_DIR)/output" -maxdepth 4 -name '*.bin' 2>/dev/null >&2 || true; \
+		exit 1; \
+	fi; \
+	cp -f "$$image" "$(OUT_DIR)/cunea-slim-$(BOARD).bin"; \
+	printf 'Built firmware image: %s\n' "$(OUT_DIR)/cunea-slim-$(BOARD).bin"
 
 docker-image:
-	docker build -t "$(DOCKER_IMAGE)" -f "$(FIRMWARE_DIR)/Dockerfile" "$(FIRMWARE_DIR)"
+	docker build \
+		--build-arg BUILDER_UID="$(BUILDER_UID)" \
+		--build-arg BUILDER_GID="$(BUILDER_GID)" \
+		-t "$(DOCKER_IMAGE)" \
+		-f "$(FIRMWARE_DIR)/Dockerfile" \
+		"$(FIRMWARE_DIR)"
 
 docker-build: verify-overlay docker-image
 	@mkdir -p "$(BUILD_ROOT)" "$(OUT_DIR)"
 	docker run --rm \
+		--user "$(BUILDER_UID):$(BUILDER_GID)" \
+		-e HOME=/tmp/builder \
+		-e USER=builder \
+		-e LOGNAME=builder \
 		-e BOARD="$(BOARD)" \
 		-e SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" \
 		-v "$(FIRMWARE_DIR):/work" \
 		-w /work \
 		"$(DOCKER_IMAGE)" \
-		make BOARD="$(BOARD)" build
+		sh -c 'mkdir -p "$$HOME" && exec make BOARD="$(BOARD)" build'
 
 convert-camera: verify-overlay
 	./scripts/convert-camera.sh "$(HOST)"

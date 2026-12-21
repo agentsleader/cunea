@@ -105,6 +105,7 @@ import { VisionRouter } from './cloud-vision.ts';
 import type { CloudVisionConfig } from './cloud-vision.ts';
 import { compileNaturalZoneRule, evaluateZoneRule, ZoneRuleStore } from './zone-rules.ts';
 import type { VlmZoneRule, ZoneRect, ZoneRuleAction, ZoneRuleEvaluationResult, ZoneRuleTriggerMode } from './zone-rules.ts';
+import { FirmwareOtaManager } from './firmware-ota.ts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const fixture = resolve(root, 'fixtures/staged-roll.mp4');
@@ -270,6 +271,7 @@ const visionRouter = VisionRouter.open(nurseryDirectory, {
     : {}),
 });
 const zoneRules = ZoneRuleStore.open(nurseryDirectory);
+const firmwareOta = new FirmwareOtaManager();
 const ZONE_RULE_EVAL_INTERVAL_MS = 3_000;
 let zoneRulesInFlight = false;
 const lastZoneRuleEvalAt = new Map<string, number>();
@@ -1324,6 +1326,9 @@ const cameraMethods: Readonly<Record<string, readonly string[]>> = {
   '/api/camera/smart-location': ['GET'],
   '/api/camera/smart-location/scan': ['POST'],
   '/api/camera/smart-location/apply': ['POST'],
+  '/api/camera/firmware': ['GET'],
+  '/api/camera/firmware/check': ['POST'],
+  '/api/camera/firmware/install': ['POST'],
   '/api/camera/tls': ['GET'],
   '/api/camera/tls/trust': ['POST'],
   '/api/camera/tls/forget': ['POST'],
@@ -1599,6 +1604,57 @@ async function handleCamera(req: IncomingMessage, res: ServerResponse, url: URL)
     if (path === '/api/camera/soothe') {
       await sootheCamera(id ?? activeCameraId, await readCameraBody(req));
       return respond(res, 200, { status: 'ok' });
+    }
+    if (path === '/api/camera/firmware') {
+      const targetId = id ?? activeCameraId ?? cameras.selectedId;
+      if (!targetId) throw new ThinginoError(400, 'Select a camera first.');
+      const profile = cameras.profile(targetId);
+      if (!profile) throw new ThinginoError(404, 'Camera not found.');
+      const current = firmwareOta.getState(targetId);
+      if (current.phase === 'idle' && !current.cameraInfo) {
+        const origin = `${profile.scheme}://${profile.host}`;
+        const apiKey = cameras.adminApiKey(targetId);
+        const checked = await firmwareOta.checkCamera({
+          cameraId: targetId,
+          origin,
+          apiKey,
+          fallbackBoard: 'wyze_cam4_t41nq_os04d10_atbm6062s',
+        });
+        return respond(res, 200, checked);
+      }
+      return respond(res, 200, current);
+    }
+    if (path === '/api/camera/firmware/check') {
+      const targetId = id ?? activeCameraId ?? cameras.selectedId;
+      if (!targetId) throw new ThinginoError(400, 'Select a camera first.');
+      const profile = cameras.profile(targetId);
+      if (!profile) throw new ThinginoError(404, 'Camera not found.');
+      const origin = `${profile.scheme}://${profile.host}`;
+      const apiKey = cameras.adminApiKey(targetId);
+      const checked = await firmwareOta.checkCamera({
+        cameraId: targetId,
+        origin,
+        apiKey,
+        fallbackBoard: 'wyze_cam4_t41nq_os04d10_atbm6062s',
+      });
+      return respond(res, 200, checked);
+    }
+    if (path === '/api/camera/firmware/install') {
+      const targetId = id ?? activeCameraId ?? cameras.selectedId;
+      if (!targetId) throw new ThinginoError(400, 'Select a camera first.');
+      const profile = cameras.profile(targetId);
+      if (!profile) throw new ThinginoError(404, 'Camera not found.');
+      const apiKey = cameras.adminApiKey(targetId);
+      if (!apiKey) throw new ThinginoError(401, 'Pair this camera with its admin key before updating firmware.');
+      const origin = `${profile.scheme}://${profile.host}`;
+      recordAudit({ kind: 'camera_paired', actor: 'Owner', detail: 'Camera OTA firmware update started', cameraId: targetId });
+      const state = await firmwareOta.installUpdate({
+        cameraId: targetId,
+        origin,
+        apiKey,
+        fallbackBoard: 'wyze_cam4_t41nq_os04d10_atbm6062s',
+      });
+      return respond(res, 200, state);
     }
     if (path === '/api/camera/smart-location') {
       const requestedId = url.searchParams.get('cameraId') ?? url.searchParams.get('id');

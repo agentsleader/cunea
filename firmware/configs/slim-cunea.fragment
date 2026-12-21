@@ -7,7 +7,7 @@
 # physical button pairing.
 
 # --- Branding & Immutable Overlay Wiring ---
-BR2_TARGET_GENERIC_HOSTNAME="cunea-$(SOC_MODEL)"
+BR2_TARGET_GENERIC_HOSTNAME="cunea-cam"
 BR2_TARGET_GENERIC_ISSUE="Welcome to Cunea Slim-Thingino firmware"
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_THINGINO_PATH)/overlay $(BR2_EXTERNAL_CUNEA_SLIM_THINGINO_PATH)/rootfs-overlay"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_THINGINO_PATH)/scripts/rootfs_script.sh $(BR2_EXTERNAL_CUNEA_SLIM_THINGINO_PATH)/board/cunea/post-build.sh"
@@ -74,6 +74,9 @@ BR2_PACKAGE_DROPBEAR_DISABLE_REVERSEDNS=y
 # BR2_PACKAGE_THINGINO_SNMPD is not set
 # BR2_PACKAGE_THINGINO_ISP_INSPECTOR is not set
 # BR2_PACKAGE_THINGINO_DIAG is not set
+# Strip upstream remote auto-upgrade scripts (gestalt / GitHub master fetches);
+# BusyBox built-in flashcp + flash_eraseall + sha256sum remain enabled in
+# package/busybox/busybox.config so authenticated local OTA via cunea-ota.cgi works.
 # BR2_PACKAGE_THINGINO_SYSUPGRADE is not set
 BR2_PACKAGE_THINGINO_VPN_NONE=y
 # BR2_PACKAGE_THINGINO_VPN_WIREGUARD is not set

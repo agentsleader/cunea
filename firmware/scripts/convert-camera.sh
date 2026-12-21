@@ -39,6 +39,7 @@ OVERLAY_DIR="$FIRMWARE_DIR/rootfs-overlay"
 for req in \
     var/www/x/cunea-pair.cgi \
     var/www/x/cunea-p2p.cgi \
+    var/www/x/cunea-ota.cgi \
     usr/sbin/cunea-pair-button \
     usr/sbin/cunea-p2p-agent.sh \
     etc/init.d/S96cunea-p2p \
@@ -58,6 +59,7 @@ trap 'exit 1' HUP INT TERM
 COPYFILE_DISABLE=1 tar -C "$OVERLAY_DIR" -cf "$archive" \
     var/www/x/cunea-pair.cgi \
     var/www/x/cunea-p2p.cgi \
+    var/www/x/cunea-ota.cgi \
     usr/sbin/cunea-pair-button \
     usr/sbin/cunea-p2p-agent.sh \
     etc/init.d/S96cunea-p2p \
@@ -78,6 +80,7 @@ tar -xf - -C "$stage"
 for script in \
     var/www/x/cunea-pair.cgi \
     var/www/x/cunea-p2p.cgi \
+    var/www/x/cunea-ota.cgi \
     usr/sbin/cunea-pair-button \
     usr/sbin/cunea-p2p-agent.sh \
     etc/init.d/S96cunea-p2p \
@@ -98,6 +101,7 @@ install_atomic() {
 
 install_atomic "$stage/var/www/x/cunea-pair.cgi" /var/www/x/cunea-pair.cgi 755
 install_atomic "$stage/var/www/x/cunea-p2p.cgi" /var/www/x/cunea-p2p.cgi 755
+install_atomic "$stage/var/www/x/cunea-ota.cgi" /var/www/x/cunea-ota.cgi 755
 install_atomic "$stage/usr/sbin/cunea-pair-button" /usr/sbin/cunea-pair-button 755
 install_atomic "$stage/usr/sbin/cunea-p2p-agent.sh" /usr/sbin/cunea-p2p-agent.sh 755
 install_atomic "$stage/etc/init.d/S96cunea-p2p" /etc/init.d/S96cunea-p2p 755
@@ -199,6 +203,7 @@ chmod 644 /etc/cunea-firstboot.done
 
 printf '=== Cunea Slim-Thingino Conversion Verified ===\n'
 printf '  Pairing CGI:   %s\n' "$([ -x /var/www/x/cunea-pair.cgi ] && printf ok || printf missing)"
+printf '  OTA CGI:       %s\n' "$([ -x /var/www/x/cunea-ota.cgi ] && printf ok || printf missing)"
 printf '  Button hook:   %s\n' "$([ -n "$button_conf" ] && grep -q cunea-pair-button "$button_conf" && printf ok || printf missing)"
 printf '  mDNS service:  %s\n' "$([ -f /etc/mdns.d/cunea-eye.service ] && printf '_cunea-eye._tcp' || printf missing)"
 printf '  P2P service:   %s\n' "$(/etc/init.d/S96cunea-p2p status 2>/dev/null || printf stopped)"

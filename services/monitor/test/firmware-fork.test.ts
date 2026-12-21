@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ const shellScripts = [
   'board/cunea/post-build.sh',
   'rootfs-overlay/var/www/x/cunea-pair.cgi',
   'rootfs-overlay/var/www/x/cunea-p2p.cgi',
+  'rootfs-overlay/var/www/x/cunea-ota.cgi',
   'rootfs-overlay/usr/sbin/cunea-pair-button',
   'rootfs-overlay/usr/sbin/cunea-p2p-agent.sh',
   'rootfs-overlay/etc/init.d/S96cunea-p2p',
@@ -52,6 +54,41 @@ function parseCgi(stdout: string) {
   assert(statusLine, `Missing Status header in ${headerBlock}`);
   const statusCode = Number.parseInt(statusLine.replace(/^Status:\s*/, '').split(' ')[0] ?? '', 10);
   return { statusCode, headers: headerBlock, json: JSON.parse(body) as Record<string, unknown> };
+}
+
+function runCgi(scriptPath: string, env: Record<string, string>, body?: Buffer) {
+  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn('/bin/sh', [scriptPath], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({
+        code,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
+    });
+    if (body && body.length > 0) {
+      child.stdin.end(body);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+async function waitForFile(path: string, timeoutMs = 3000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      return await readFile(path, 'utf8');
+    } catch {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  throw new Error(`Timed out waiting for file: ${path}`);
 }
 
 test('all shell scripts under firmware/ parse cleanly as strict POSIX sh and are executable', async () => {
@@ -363,6 +400,249 @@ test('make-firstboot-env.sh validates inputs and creates a 0600 env file', async
     run('/bin/sh', [tool, '--hostname', 'Bad_Host;id', '--out', out], { encoding: 'utf8' }),
     { code: 2 },
   );
+});
+
+test('cunea-ota.cgi enforces LAN + X-API-Key, serves release info, validates board/size/sha256, and invokes flasher only on verified payloads', async (t) => {
+  const dir = await scratch(t, 'cunea-ota-test-');
+  const tmpStage = join(dir, 'stage');
+  await mkdir(tmpStage, { recursive: true });
+
+  const cgi = join(firmwareDir, 'rootfs-overlay/var/www/x/cunea-ota.cgi');
+  const keyPath = join(dir, 'thingino-api.key');
+  const releasePath = join(dir, 'cunea-release');
+  const osReleasePath = join(dir, 'os-release');
+  const flashMarker = join(dir, 'flasher-invoked.txt');
+  const mockFlasher = join(dir, 'mock-flasher.sh');
+
+  const validKey = 'a'.repeat(64);
+  const wrongKey = 'b'.repeat(64);
+  const board = 'wyze_cam4_t41nq_os04d10_atbm6062s';
+  const otherBoard = 'wyze_cam4_t41nq_gc4653_atbm6062s';
+
+  await writeFile(keyPath, `${validKey}\n`, { mode: 0o600 });
+  await writeFile(
+    releasePath,
+    [
+      'CUNEA_FIRMWARE_NAME="Cunea Slim-Thingino"',
+      'CUNEA_FIRMWARE_VERSION="0.1.0"',
+      'UPSTREAM_COMMIT="e76c6dc"',
+      `BOARD="${board}"`,
+    ].join('\n') + '\n',
+    { mode: 0o644 },
+  );
+  await writeFile(
+    osReleasePath,
+    `IMAGE_ID=${otherBoard}-4.4\nVERSION_ID=fallback-1.2\n`,
+    { mode: 0o644 },
+  );
+  await writeFile(
+    mockFlasher,
+    [
+      '#!/bin/sh',
+      'set -eu',
+      'fw="$1"',
+      'bytes=$(wc -c <"$fw" | tr -d "[:space:]")',
+      'if command -v sha256sum >/dev/null 2>&1; then',
+      '  digest=$(sha256sum "$fw" | awk "{print \\$1}")',
+      'else',
+      '  digest=$(shasum -a 256 "$fw" | awk "{print \\$1}")',
+      'fi',
+      `printf '%s|%s|%s\\n' "$fw" "$bytes" "$digest" > "${flashMarker}"`,
+    ].join('\n') + '\n',
+    { mode: 0o755 },
+  );
+
+  const baseEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    CUNEA_API_KEY_FILE: keyPath,
+    CUNEA_RELEASE_FILE: releasePath,
+    CUNEA_OS_RELEASE_FILE: osReleasePath,
+    CUNEA_OTA_TMPDIR: tmpStage,
+    CUNEA_OTA_MIN_BYTES: '16',
+    CUNEA_OTA_MAX_BYTES: '4096',
+    CUNEA_OTA_FLASH_CMD: mockFlasher,
+  };
+
+  // 1. Reject public, loopback, IPv4-mapped IPv6, and empty REMOTE_ADDR (403)
+  for (const badAddr of ['8.8.8.8', '127.0.0.1', '::1', '::ffff:192.168.1.9', '']) {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      REMOTE_ADDR: badAddr,
+      HTTP_X_API_KEY: validKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    assert.equal(parseCgi(stdout).statusCode, 403, `Expected 403 for ${badAddr}`);
+  }
+
+  // 2. Reject missing, wrong, malformed X-API-Key and unpaired camera (401)
+  for (const badKey of ['', wrongKey, 'short', 'g'.repeat(64)]) {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      REMOTE_ADDR: '192.168.1.9',
+      HTTP_X_API_KEY: badKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    assert.equal(parseCgi(stdout).statusCode, 401, `Expected 401 for key=${badKey}`);
+  }
+  {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      CUNEA_API_KEY_FILE: join(dir, 'missing-key'),
+      REMOTE_ADDR: '192.168.1.9',
+      HTTP_X_API_KEY: validKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    assert.equal(parseCgi(stdout).statusCode, 401, 'Expected 401 when unpaired');
+  }
+
+  // 3. GET ?info=1 returns accurate release metadata on IPv4 & IPv6 private LAN
+  for (const lanAddr of ['192.168.1.9', 'fe80::1234', 'fd98::1']) {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      REMOTE_ADDR: lanAddr,
+      HTTP_X_API_KEY: validKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 200, `Expected 200 for ${lanAddr}`);
+    assert.deepEqual(res.json, {
+      supported: true,
+      board,
+      version: '0.1.0',
+      upstreamCommit: 'e76c6dc',
+      otaReady: true,
+    });
+  }
+
+  // 4. GET ?info=1 falls back to /etc/os-release when /etc/cunea-release is absent
+  {
+    const { stdout } = await runCgi(cgi, {
+      ...baseEnv,
+      CUNEA_RELEASE_FILE: join(dir, 'no-cunea-release'),
+      REMOTE_ADDR: '10.0.0.5',
+      HTTP_X_API_KEY: validKey,
+      REQUEST_METHOD: 'GET',
+      QUERY_STRING: 'info=1',
+    });
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.board, otherBoard);
+    assert.equal(res.json.version, 'fallback-1.2');
+    assert.equal(res.json.upstreamCommit, 'unknown');
+  }
+
+  const payload = Buffer.from('CUNEA-SLIM-THINGINO-VERIFIED-OTA-IMAGE-PAYLOAD-0123456789');
+  const payloadSha = createHash('sha256').update(payload).digest('hex');
+  const wrongSha = '0'.repeat(64);
+
+  // 5. Reject browser cross-origin POST (403)
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        HTTP_ORIGIN: 'https://evil.example',
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${payloadSha}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+      },
+      payload,
+    );
+    assert.equal(parseCgi(stdout).statusCode, 403);
+  }
+
+  // 6. Reject mismatched board (409 Conflict)
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${payloadSha}&board=${otherBoard}`,
+        CONTENT_LENGTH: String(payload.length),
+      },
+      payload,
+    );
+    assert.equal(parseCgi(stdout).statusCode, 409);
+  }
+
+  // 7. Reject oversized payload (413 Payload Too Large)
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${payloadSha}&board=${board}`,
+        CONTENT_LENGTH: '8192',
+      },
+      payload,
+    );
+    assert.equal(parseCgi(stdout).statusCode, 413);
+  }
+
+  // 8. Reject tampered SHA-256 (400) and verify temp file is cleaned up
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: '192.168.1.9',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${wrongSha}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+      },
+      payload,
+    );
+    assert.equal(parseCgi(stdout).statusCode, 400);
+    const leftover = (await readdir(tmpStage)).filter((f) => f.startsWith('cunea-ota.'));
+    assert.deepEqual(leftover, [], `Expected temp files cleaned up, found: ${leftover.join(', ')}`);
+  }
+
+  // Flasher must NEVER have been invoked by any rejected request
+  await assert.rejects(stat(flashMarker), { code: 'ENOENT' });
+
+  // 9. Valid POST returns 202 Accepted and invokes flasher with verified staged firmware
+  {
+    const { stdout } = await runCgi(
+      cgi,
+      {
+        ...baseEnv,
+        REMOTE_ADDR: 'fe80::1234',
+        HTTP_X_API_KEY: validKey,
+        REQUEST_METHOD: 'POST',
+        QUERY_STRING: `sha256=${payloadSha}&board=${board}`,
+        CONTENT_LENGTH: String(payload.length),
+      },
+      payload,
+    );
+    const res = parseCgi(stdout);
+    assert.equal(res.statusCode, 202);
+    assert.deepEqual(res.json, {
+      ok: true,
+      status: 'flashing',
+      board,
+      sha256: payloadSha,
+      bytes: payload.length,
+    });
+
+    const recorded = (await waitForFile(flashMarker)).trim();
+    const [stagedPath, recordedBytes, recordedDigest] = recorded.split('|');
+    assert(stagedPath?.startsWith(join(tmpStage, 'cunea-ota.')), `Unexpected staged path: ${stagedPath}`);
+    assert.equal(recordedBytes, String(payload.length));
+    assert.equal(recordedDigest, payloadSha);
+  }
 });
 
 test('firmware/ contains zero private brand, home path, personal IP, or MAC leaks', async () => {

@@ -153,6 +153,10 @@ export class CameraRegistry {
     if (this.#devices.has(id)) return this.#secrets.get(id)?.stream;
   }
 
+  adminApiKey(id: string): string | undefined {
+    if (this.#devices.has(id)) return this.#secrets.get(id)?.adminApiKey;
+  }
+
   #publicProfile(profile: RegisteredCamera['profile']): CameraDevice {
     const entry = this.#secrets.get(profile.id);
     return { ...profile, stream: { ...profile.stream }, hasSavedCredentials: Boolean(entry?.stream),
