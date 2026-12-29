@@ -427,14 +427,29 @@ function utcDayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
-const cloudSafeLookup: LookupFunction = (hostname, _options, callback) => {
+const cloudSafeLookup: LookupFunction = (hostname, options, callback) => {
   dns.lookup(hostname, { all: true }, (error, addresses) => {
+    const wantsAll = typeof options === 'object' && options !== null && options.all === true;
     if (error || !addresses.length) {
-      callback(error ?? new Error('Unable to resolve cloud vision host.'), '', 4);
+      const err = error ?? new Error('Unable to resolve cloud vision host.');
+      if (wantsAll) {
+        (callback as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(err, []);
+      } else {
+        callback(err, '', 4);
+      }
       return;
     }
     if (addresses.some(({ address }) => isBlockedIpAddress(address))) {
-      callback(new Error('Cloud vision host resolved to a blocked private or internal IP address.'), '', 4);
+      const err = new Error('Cloud vision host resolved to a blocked private or internal IP address.');
+      if (wantsAll) {
+        (callback as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(err, []);
+      } else {
+        callback(err, '', 4);
+      }
+      return;
+    }
+    if (wantsAll) {
+      (callback as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(null, addresses);
       return;
     }
     const chosen = addresses[0];
